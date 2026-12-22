@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Native Fedora/Linux (Wayland/GTK4/Libadwaita) desktop UI and CLI client for Filbert"
 
 [[bin]]

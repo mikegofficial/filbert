@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+publish = false
 description = "Core rule engine, pattern matcher, actions, undo log, XDG trash manager, and Linux App Sweep scanner for Filbert"
 
 [dependencies]
