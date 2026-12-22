@@ -3,7 +3,7 @@ use crate::engine::{FolderPreview, FolderRunReport};
 use crate::store::ActivityEntry;
 use crate::trash::{TrashReport, TrashStats};
 use crate::undo::UndoReport;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -18,7 +18,7 @@ pub struct DaemonStatus {
     pub watched_folders: usize,
     pub active_rules: usize,
     pub uptime_secs: u64,
-    pub last_sweep_at: Option<DateTime<Utc>>,
+    pub last_sweep_at: Option<Timestamp>,
     pub total_actions_session: u64,
 }
 

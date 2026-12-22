@@ -15,7 +15,7 @@ use crate::pattern::{
     compile_match_pattern, is_unsafe_control_or_bidi, sanitize_relative_subpath,
     validate_rename_component, REGEX_SIZE_LIMIT,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -137,7 +137,7 @@ pub fn build_folder_summary(folder_path: &Path, ignore_patterns: &[String]) -> F
     let mut shape_counts: HashMap<String, usize> = HashMap::new();
     let mut total_entries_scanned = 0usize;
     let mut truncated = false;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     if let Ok(entries) = fs::read_dir(folder_path) {
         for entry in entries.flatten() {
@@ -188,7 +188,8 @@ pub fn build_folder_summary(folder_path: &Path, ignore_patterns: &[String]) -> F
 
             let modified = eff_meta
                 .modified()
-                .map(DateTime::<Utc>::from)
+                .ok()
+                .and_then(|st| Timestamp::try_from(st).ok())
                 .unwrap_or(now);
             let age_b = age_bucket(now, modified);
             *counts_by_age_bucket.entry(age_b.to_string()).or_insert(0) += 1;
@@ -240,8 +241,8 @@ fn size_bucket(bytes: u64) -> &'static str {
     }
 }
 
-fn age_bucket(now: DateTime<Utc>, modified: DateTime<Utc>) -> &'static str {
-    let days = (now - modified).num_days().max(0);
+fn age_bucket(now: Timestamp, modified: Timestamp) -> &'static str {
+    let days = (now.duration_since(modified).as_secs() / 86_400).max(0);
     if days < 1 {
         "<1d"
     } else if days < 7 {
@@ -1704,9 +1705,9 @@ mod tests {
             parent_name: "Downloads".into(),
             kind: FileKind::Pdf,
             size: 10,
-            modified: Utc::now(),
-            accessed: Utc::now(),
-            added: Utc::now(),
+            modified: Timestamp::now(),
+            accessed: Timestamp::now(),
+            added: Timestamp::now(),
             is_dir: false,
             is_symlink: false,
             is_hidden: false,
@@ -1724,7 +1725,7 @@ mod tests {
             folder_name: "Downloads",
             captures: &caps,
             counter: 1,
-            now: Utc::now(),
+            now: Timestamp::now(),
         };
         let out = expand_path_template(Path::new("/tmp/Documents/{vendor}"), &ctx);
         assert!(!out.to_string_lossy().contains(".."));

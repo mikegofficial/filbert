@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -135,9 +135,9 @@ pub struct FileMetadata {
     pub parent_name: String,
     pub kind: FileKind,
     pub size: u64,
-    pub modified: DateTime<Utc>,
-    pub accessed: DateTime<Utc>,
-    pub added: DateTime<Utc>,
+    pub modified: Timestamp,
+    pub accessed: Timestamp,
+    pub added: Timestamp,
     pub is_dir: bool,
     pub is_symlink: bool,
     pub is_hidden: bool,
@@ -177,16 +177,19 @@ impl FileMetadata {
 
         let modified = effective_meta
             .modified()
-            .map(DateTime::<Utc>::from)
-            .unwrap_or_else(|_| Utc::now());
+            .ok()
+            .and_then(|st| Timestamp::try_from(st).ok())
+            .unwrap_or_else(Timestamp::now);
         let accessed = effective_meta
             .accessed()
-            .map(DateTime::<Utc>::from)
+            .ok()
+            .and_then(|st| Timestamp::try_from(st).ok())
             .unwrap_or(modified);
         // Linux ext4/btrfs exposes btime via created(); fall back to modified if unsupported.
         let added = effective_meta
             .created()
-            .map(DateTime::<Utc>::from)
+            .ok()
+            .and_then(|st| Timestamp::try_from(st).ok())
             .unwrap_or(modified);
 
         let mode = effective_meta.permissions().mode();

@@ -8,7 +8,7 @@ use crate::pattern::{
 };
 use crate::trash::{move_to_trash, TrashPaths};
 use crate::undo::{copy_dir_recursive, move_path_any_fs, UndoRecord};
-use chrono::Utc;
+use jiff::Timestamp;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -97,7 +97,7 @@ pub fn execute_actions(
             folder_name: ctx.folder_name,
             captures: ctx.captures,
             counter: ctx.counter,
-            now: Utc::now(),
+            now: Timestamp::now(),
         };
 
         match action {

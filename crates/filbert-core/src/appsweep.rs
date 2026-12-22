@@ -1,7 +1,7 @@
 use crate::config::AppSweepConfig;
 use crate::store::{AppSweepSnapshot, RemovedAppRecord};
 use crate::trash::{dir_or_file_size, move_to_trash, TrashPaths};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -104,7 +104,7 @@ pub fn scan_app_leftovers(
                     let rec = RemovedAppRecord {
                         id: id.clone(),
                         source: "Flatpak".into(),
-                        removed_at: Utc::now(),
+                        removed_at: Timestamp::now(),
                     };
                     newly_removed.push(rec.clone());
                     all_removed.push(rec);
@@ -117,7 +117,7 @@ pub fn scan_app_leftovers(
                     let rec = RemovedAppRecord {
                         id: pkg.clone(),
                         source: "RPM".into(),
-                        removed_at: Utc::now(),
+                        removed_at: Timestamp::now(),
                     };
                     newly_removed.push(rec.clone());
                     all_removed.push(rec);
@@ -130,7 +130,7 @@ pub fn scan_app_leftovers(
                     let rec = RemovedAppRecord {
                         id: name.clone(),
                         source: "AppImage".into(),
-                        removed_at: Utc::now(),
+                        removed_at: Timestamp::now(),
                     };
                     newly_removed.push(rec.clone());
                     all_removed.push(rec);
@@ -171,7 +171,7 @@ pub fn scan_app_leftovers(
                 reason: format!(
                     "{} app removed {}",
                     rec.source,
-                    rec.removed_at.format("%Y-%m-%d")
+                    rec.removed_at.strftime("%Y-%m-%d")
                 ),
                 paths: leftovers,
                 total_bytes,
@@ -189,7 +189,7 @@ pub fn scan_app_leftovers(
 
     // Optional: keep snapshot fresh so future removals are detected immediately.
     let updated_snapshot = AppSweepSnapshot {
-        captured_at: Some(Utc::now()),
+        captured_at: Some(Timestamp::now()),
         flatpak_apps: if cfg.scan_flatpak && !current_flatpaks.is_empty() {
             current_flatpaks
         } else {

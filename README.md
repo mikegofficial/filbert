@@ -6,9 +6,19 @@ A fast, native Linux (**Fedora Wayland / GTK4 / Libadwaita**) automated file org
 
 ## Screenshots
 
-| Dark Mode | Light Mode |
-| :---: | :---: |
-| ![Filbert Dark Mode](docs/screenshots/main.png) | ![Filbert Light Mode](docs/screenshots/light.png) |
+### Dark Mode (Fedora / Libadwaita)
+
+![Filbert Dark Mode](docs/screenshots/main.png)
+
+### Light Mode (Fedora / Libadwaita)
+
+![Filbert Light Mode](docs/screenshots/light.png)
+
+### Optional Privacy-First AI Rule Assistant
+
+| Safety & Privacy Explainer | Mandatory Cloud Payload Preview | AI Assistant Preferences |
+| :---: | :---: | :---: |
+| ![Safety & Privacy Explainer](docs/screenshots/ai-explainer.png) | ![Cloud Payload Preview Gate](docs/screenshots/ai-preview.png) | ![AI Assistant Preferences](docs/screenshots/ai-preferences.png) |
 
 ## Why Filbert?
 

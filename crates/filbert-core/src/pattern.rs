@@ -1,5 +1,6 @@
 use crate::metadata::{format_bytes, FileMetadata};
-use chrono::{DateTime, Local, Utc};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 
@@ -227,7 +228,7 @@ pub struct TemplateContext<'a> {
     pub folder_name: &'a str,
     pub captures: &'a HashMap<String, String>,
     pub counter: u64,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 /// Expand an action template such as `{date_modified:%Y-%m-%d}_{vendor|slug}_{counter:3}.{ext}`.
@@ -269,28 +270,23 @@ fn resolve_action_token(expr: &str, ctx: &TemplateContext<'_>) -> String {
     value
 }
 
+fn format_local_ts(ts: Timestamp, fmt: &str) -> String {
+    let zoned = ts.to_zoned_datetime(TimeZone::system());
+    jiff::fmt::strtime::format(fmt, &zoned).unwrap_or_else(|_| zoned.strftime("%Y-%m-%d").to_string())
+}
+
 fn lookup_token_value(core: &str, ctx: &TemplateContext<'_>) -> String {
     if let Some(fmt) = core.strip_prefix("date_now:") {
-        return ctx.now.with_timezone(&Local).format(fmt).to_string();
+        return format_local_ts(ctx.now, fmt);
     }
     if let Some(fmt) = core.strip_prefix("date_modified:") {
-        return ctx
-            .meta
-            .modified
-            .with_timezone(&Local)
-            .format(fmt)
-            .to_string();
+        return format_local_ts(ctx.meta.modified, fmt);
     }
     if let Some(fmt) = core.strip_prefix("date_added:") {
-        return ctx.meta.added.with_timezone(&Local).format(fmt).to_string();
+        return format_local_ts(ctx.meta.added, fmt);
     }
     if let Some(fmt) = core.strip_prefix("date_accessed:") {
-        return ctx
-            .meta
-            .accessed
-            .with_timezone(&Local)
-            .format(fmt)
-            .to_string();
+        return format_local_ts(ctx.meta.accessed, fmt);
     }
     if let Some(width_str) = core.strip_prefix("counter:") {
         let width: usize = width_str.parse().unwrap_or(1);
@@ -307,25 +303,10 @@ fn lookup_token_value(core: &str, ctx: &TemplateContext<'_>) -> String {
         "rule" => ctx.rule_name.to_string(),
         "folder" => ctx.folder_name.to_string(),
         "counter" => ctx.counter.to_string(),
-        "date_now" => ctx.now.with_timezone(&Local).format("%Y-%m-%d").to_string(),
-        "date_modified" => ctx
-            .meta
-            .modified
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string(),
-        "date_added" => ctx
-            .meta
-            .added
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string(),
-        "date_accessed" => ctx
-            .meta
-            .accessed
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string(),
+        "date_now" => format_local_ts(ctx.now, "%Y-%m-%d"),
+        "date_modified" => format_local_ts(ctx.meta.modified, "%Y-%m-%d"),
+        "date_added" => format_local_ts(ctx.meta.added, "%Y-%m-%d"),
+        "date_accessed" => format_local_ts(ctx.meta.accessed, "%Y-%m-%d"),
         other => ctx
             .captures
             .get(other)
@@ -503,9 +484,9 @@ mod tests {
             parent_name: "Downloads".into(),
             kind: FileKind::Pdf,
             size: 2048,
-            modified: Utc::now(),
-            accessed: Utc::now(),
-            added: Utc::now(),
+            modified: Timestamp::now(),
+            accessed: Timestamp::now(),
+            added: Timestamp::now(),
             is_dir: false,
             is_symlink: false,
             is_hidden: false,
@@ -555,7 +536,7 @@ mod tests {
             folder_name: "Downloads",
             captures: &caps,
             counter: 7,
-            now: Utc::now(),
+            now: Timestamp::now(),
         };
         let out = expand_template("{vendor|slug}_{counter:3}.{ext}", &ctx);
         assert_eq!(out, "acme-corp_007.pdf");

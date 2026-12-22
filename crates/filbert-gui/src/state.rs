@@ -230,7 +230,7 @@ impl AppController {
         let cfg = self.config.borrow().trash.clone();
         let rep = sweep_trash(&self.trash, &cfg, dry_run);
         if !dry_run {
-            self.config.borrow_mut().trash.last_sweep_at = Some(chrono::Utc::now());
+            self.config.borrow_mut().trash.last_sweep_at = Some(jiff::Timestamp::now());
             self.save_config();
         }
         rep

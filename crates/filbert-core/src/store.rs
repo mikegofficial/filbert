@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::undo::UndoRecord;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -124,7 +124,7 @@ impl ActivityStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityEntry {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub folder_name: String,
     pub rule_id: String,
     pub rule_name: String,
@@ -147,7 +147,7 @@ impl ActivityEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSweepSnapshot {
-    pub captured_at: Option<DateTime<Utc>>,
+    pub captured_at: Option<Timestamp>,
     pub flatpak_apps: BTreeSet<String>,
     pub rpm_packages: BTreeSet<String>,
     pub appimage_names: BTreeSet<String>,
@@ -159,7 +159,7 @@ pub struct AppSweepSnapshot {
 pub struct RemovedAppRecord {
     pub id: String,
     pub source: String,
-    pub removed_at: DateTime<Utc>,
+    pub removed_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -171,7 +171,7 @@ pub struct AppState {
     /// Per-rule total match count shown in UI.
     pub rule_match_counts: HashMap<String, u64>,
     /// Last time a given file path matched a given rule (for `DateLastMatched` condition).
-    pub file_last_matched: HashMap<String, DateTime<Utc>>,
+    pub file_last_matched: HashMap<String, Timestamp>,
     pub app_sweep: AppSweepSnapshot,
 }
 
@@ -199,7 +199,7 @@ impl AppState {
             .entry(rule_id.to_string())
             .or_insert(0) += 1;
         self.file_last_matched
-            .insert(file_path.to_string_lossy().to_string(), Utc::now());
+            .insert(file_path.to_string_lossy().to_string(), Timestamp::now());
         // Bound map size lazily so state.json stays lean.
         if self.file_last_matched.len() > 10_000 {
             let mut items: Vec<_> = self
@@ -215,7 +215,7 @@ impl AppState {
         }
     }
 
-    pub fn last_matched_for(&self, file_path: &Path) -> Option<DateTime<Utc>> {
+    pub fn last_matched_for(&self, file_path: &Path) -> Option<Timestamp> {
         self.file_last_matched
             .get(&file_path.to_string_lossy().to_string())
             .copied()

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -1119,7 +1119,7 @@ pub struct TrashConfig {
     pub check_interval_mins: u64,
     /// Send a desktop notification when items are permanently purged.
     pub notify_on_purge: bool,
-    pub last_sweep_at: Option<DateTime<Utc>>,
+    pub last_sweep_at: Option<Timestamp>,
 }
 
 impl Default for TrashConfig {

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use filbert_core::actions::send_notification;
 use filbert_core::appsweep::{scan_app_leftovers, trash_leftovers};
 use filbert_core::engine::{preview_folder, run_folder, FolderRunReport};
@@ -31,7 +31,7 @@ struct SharedState {
     paths: StorePaths,
     trash: TrashPaths,
     started_at: Instant,
-    last_sweep_at: Option<DateTime<Utc>>,
+    last_sweep_at: Option<Timestamp>,
     last_trash_check: Option<Instant>,
     last_appsweep_check: Option<Instant>,
     last_config_mtime: Option<SystemTime>,
@@ -115,7 +115,7 @@ impl SharedState {
             }
             reports.push(report);
         }
-        self.last_sweep_at = Some(Utc::now());
+        self.last_sweep_at = Some(Timestamp::now());
         self.save_state();
         reports
     }
@@ -149,7 +149,7 @@ impl SharedState {
                         ),
                     );
                 }
-                self.config.trash.last_sweep_at = Some(Utc::now());
+                self.config.trash.last_sweep_at = Some(Timestamp::now());
                 self.save_config();
                 self.last_config_mtime = fs::metadata(&self.paths.config_file)
                     .and_then(|m| m.modified())
@@ -493,7 +493,7 @@ fn dispatch_request(req: IpcRequest, shared: &Arc<Mutex<SharedState>>) -> IpcRes
             let mut guard = shared.lock().unwrap();
             let rep = sweep_trash(&guard.trash, &guard.config.trash, dry_run);
             if !dry_run {
-                guard.config.trash.last_sweep_at = Some(Utc::now());
+                guard.config.trash.last_sweep_at = Some(Timestamp::now());
                 guard.save_config();
             }
             IpcResponse::TrashReport(rep)

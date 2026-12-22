@@ -3,10 +3,6 @@
 [advisories]
 version = 2
 yanked = "warn"
-ignore = [
-    # Informational unmaintained notice (not a security vulnerability); migrating off chrono is tracked separately.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice (no security vulnerability)" },
-]
 
 [licenses]
 version = 2

@@ -1,6 +1,8 @@
 use crate::config::TrashConfig;
 use crate::undo::move_path_any_fs;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use jiff::civil::DateTime as CivilDateTime;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,7 +44,7 @@ pub struct TrashItem {
     pub original_path: PathBuf,
     pub file_path: PathBuf,
     pub info_path: PathBuf,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<Timestamp>,
     pub size_bytes: u64,
     pub is_dir: bool,
     pub reason: Option<String>,
@@ -52,7 +54,7 @@ pub struct TrashItem {
 pub struct TrashStats {
     pub item_count: usize,
     pub total_bytes: u64,
-    pub oldest_deleted_at: Option<DateTime<Utc>>,
+    pub oldest_deleted_at: Option<Timestamp>,
     pub items: Vec<TrashItem>,
 }
 
@@ -91,7 +93,10 @@ pub fn move_to_trash(src: &Path, trash: &TrashPaths) -> std::io::Result<(PathBuf
 
     let abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
     let encoded_path = percent_encode_path(&abs);
-    let timestamp = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let timestamp = Timestamp::now()
+        .to_zoned_datetime(TimeZone::system())
+        .strftime("%Y-%m-%dT%H:%M:%S")
+        .to_string();
     let info_body = format!(
         "[Trash Info]\nPath={encoded_path}\nDeletionDate={timestamp}\n"
     );
@@ -110,7 +115,7 @@ pub fn move_to_trash(src: &Path, trash: &TrashPaths) -> std::io::Result<(PathBuf
 pub fn scan_trash(trash: &TrashPaths) -> TrashStats {
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
-    let mut oldest: Option<DateTime<Utc>> = None;
+    let mut oldest: Option<Timestamp> = None;
 
     if let Ok(entries) = fs::read_dir(&trash.info) {
         for entry in entries.filter_map(|e| e.ok()) {
@@ -158,7 +163,7 @@ pub fn scan_trash(trash: &TrashPaths) -> TrashStats {
     }
 
     // Oldest-first ordering for deterministic size eviction.
-    items.sort_by_key(|it| it.deleted_at.unwrap_or(DateTime::<Utc>::MAX_UTC));
+    items.sort_by_key(|it| it.deleted_at.unwrap_or(Timestamp::MAX));
 
     TrashStats {
         item_count: items.len(),
@@ -171,7 +176,7 @@ pub fn scan_trash(trash: &TrashPaths) -> TrashStats {
 /// Evaluate Trash cleanup policy (max age and/or max size) and optionally purge matched items.
 pub fn sweep_trash(trash: &TrashPaths, cfg: &TrashConfig, dry_run: bool) -> TrashReport {
     let stats = scan_trash(trash);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut to_purge = Vec::new();
     let mut remaining_bytes = stats.total_bytes;
 
@@ -180,7 +185,7 @@ pub fn sweep_trash(trash: &TrashPaths, cfg: &TrashConfig, dry_run: bool) -> Tras
     for mut item in stats.items {
         let too_old = if cfg.max_age_enabled {
             item.deleted_at
-                .map(|dt| (now - dt).num_seconds() >= (cfg.max_age_days as i64) * 86_400)
+                .map(|dt| now.duration_since(dt).as_secs() >= (cfg.max_age_days as i64) * 86_400)
                 .unwrap_or(false)
         } else {
             false
@@ -280,7 +285,7 @@ pub fn dir_or_file_size(path: &Path) -> u64 {
         .sum()
 }
 
-fn parse_trashinfo(raw: &str) -> (PathBuf, Option<DateTime<Utc>>) {
+fn parse_trashinfo(raw: &str) -> (PathBuf, Option<Timestamp>) {
     let mut path = PathBuf::new();
     let mut deleted_at = None;
     for line in raw.lines() {
@@ -288,12 +293,12 @@ fn parse_trashinfo(raw: &str) -> (PathBuf, Option<DateTime<Utc>>) {
         if let Some(val) = line.strip_prefix("Path=") {
             path = PathBuf::from(percent_decode(val));
         } else if let Some(val) = line.strip_prefix("DeletionDate=") {
-            if let Ok(naive) = NaiveDateTime::parse_from_str(val, "%Y-%m-%dT%H:%M:%S") {
-                deleted_at = Local
-                    .from_local_datetime(&naive)
-                    .single()
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .or_else(|| Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)));
+            if let Ok(naive) = CivilDateTime::strptime("%Y-%m-%dT%H:%M:%S", val) {
+                deleted_at = naive
+                    .to_zoned_datetime(TimeZone::system())
+                    .or_else(|_| naive.to_zoned_datetime(TimeZone::UTC))
+                    .ok()
+                    .map(|z| z.timestamp());
             }
         }
     }
@@ -365,8 +370,9 @@ mod tests {
         assert!(ti.exists());
 
         // Backdate DeletionDate by 45 days so age sweep picks it up.
-        let old_date = (Local::now() - chrono::Duration::days(45))
-            .format("%Y-%m-%dT%H:%M:%S")
+        let old_date = (Timestamp::now() - jiff::SignedDuration::from_hours(45 * 24))
+            .to_zoned_datetime(TimeZone::system())
+            .strftime("%Y-%m-%dT%H:%M:%S")
             .to_string();
         let content = fs::read_to_string(&ti).unwrap();
         let updated = content

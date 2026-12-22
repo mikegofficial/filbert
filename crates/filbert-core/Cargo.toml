@@ -10,7 +10,7 @@ description = "Core rule engine, pattern matcher, actions, undo log, XDG trash m
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 regex.workspace = true
 sha2.workspace = true
 uuid.workspace = true

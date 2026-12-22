@@ -7,7 +7,9 @@ use crate::metadata::FileMetadata;
 use crate::pattern::{match_pattern, matches_glob};
 use crate::store::{ActivityEntry, ActivityStatus, AppState};
 use crate::trash::TrashPaths;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use jiff::civil::Date as CivilDate;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -75,7 +77,7 @@ pub struct FolderRunReport {
 pub fn evaluate_rule(
     rule: &Rule,
     meta: &FileMetadata,
-    last_matched: Option<DateTime<Utc>>,
+    last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
 ) -> EvaluationResult {
     evaluate_rule_safe(rule, meta, last_matched, text_cache, true)
@@ -86,7 +88,7 @@ pub fn evaluate_rule(
 pub fn evaluate_rule_safe(
     rule: &Rule,
     meta: &FileMetadata,
-    last_matched: Option<DateTime<Utc>>,
+    last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
 ) -> EvaluationResult {
@@ -111,7 +113,7 @@ pub fn evaluate_rule_safe(
 fn eval_group(
     group: &ConditionGroup,
     meta: &FileMetadata,
-    last_matched: Option<DateTime<Utc>>,
+    last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
     captures: &mut HashMap<String, String>,
@@ -174,7 +176,7 @@ fn eval_group(
 fn eval_condition(
     cond: &Condition,
     meta: &FileMetadata,
-    last_matched: Option<DateTime<Utc>>,
+    last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
     captures: &mut HashMap<String, String>,
@@ -385,9 +387,10 @@ fn eval_bool(val: bool, op: Operator) -> (bool, String, Option<String>) {
     (ok, val.to_string(), None)
 }
 
-fn eval_date_condition(dt: Option<DateTime<Utc>>, cond: &Condition) -> (bool, String, Option<String>) {
+fn eval_date_condition(dt: Option<Timestamp>, cond: &Condition) -> (bool, String, Option<String>) {
+    let tz = TimeZone::system();
     let actual_str = dt
-        .map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .map(|d| d.to_zoned_datetime(tz.clone()).strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "(never)".into());
 
     match cond.operator {
@@ -400,14 +403,14 @@ fn eval_date_condition(dt: Option<DateTime<Utc>>, cond: &Condition) -> (bool, St
         return (false, actual_str, None);
     };
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     match cond.operator {
         Operator::OlderThan => {
             let Ok(n) = cond.value.trim().parse::<u64>() else {
                 return (false, actual_str, Some("Expected a whole number".into()));
             };
             let cutoff = cond.time_unit.to_seconds(n);
-            let age = (now - target_dt).num_seconds();
+            let age = now.duration_since(target_dt).as_secs();
             (age >= cutoff, actual_str, None)
         }
         Operator::NewerThan | Operator::InTheLast => {
@@ -415,28 +418,20 @@ fn eval_date_condition(dt: Option<DateTime<Utc>>, cond: &Condition) -> (bool, St
                 return (false, actual_str, Some("Expected a whole number".into()));
             };
             let cutoff = cond.time_unit.to_seconds(n);
-            let age = (now - target_dt).num_seconds();
+            let age = now.duration_since(target_dt).as_secs();
             (age <= cutoff, actual_str, None)
         }
         Operator::IsToday => {
-            let today = now.with_timezone(&Local).date_naive();
-            let d = target_dt.with_timezone(&Local).date_naive();
+            let today = now.to_zoned_datetime(tz.clone()).date();
+            let d = target_dt.to_zoned_datetime(tz).date();
             (d == today, actual_str, None)
         }
-        Operator::Before => match NaiveDate::parse_from_str(cond.value.trim(), "%Y-%m-%d") {
-            Ok(ref_date) => (
-                target_dt.with_timezone(&Local).date_naive() < ref_date,
-                actual_str,
-                None,
-            ),
+        Operator::Before => match CivilDate::strptime("%Y-%m-%d", cond.value.trim()) {
+            Ok(ref_date) => (target_dt.to_zoned_datetime(tz).date() < ref_date, actual_str, None),
             Err(_) => (false, actual_str, Some("Use YYYY-MM-DD".into())),
         },
-        Operator::After => match NaiveDate::parse_from_str(cond.value.trim(), "%Y-%m-%d") {
-            Ok(ref_date) => (
-                target_dt.with_timezone(&Local).date_naive() > ref_date,
-                actual_str,
-                None,
-            ),
+        Operator::After => match CivilDate::strptime("%Y-%m-%d", cond.value.trim()) {
+            Ok(ref_date) => (target_dt.to_zoned_datetime(tz).date() > ref_date, actual_str, None),
             Err(_) => (false, actual_str, Some("Use YYYY-MM-DD".into())),
         },
         _ => (false, actual_str, None),
@@ -743,7 +738,7 @@ fn process_single_path(
             state.record_activity(
                 ActivityEntry {
                     id: Uuid::new_v4().to_string(),
-                    timestamp: Utc::now(),
+                    timestamp: Timestamp::now(),
                     folder_name: folder.name.clone(),
                     rule_id: rule.id.clone(),
                     rule_name: rule.name.clone(),

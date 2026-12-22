@@ -282,7 +282,7 @@ pub fn open_rule_editor<F>(
                     folder_name: &folder_name,
                     captures: &eval.captures,
                     counter: 1,
-                    now: chrono::Utc::now(),
+                    now: jiff::Timestamp::now(),
                 };
                 for act in &rule.actions {
                     let preview_line = match act {

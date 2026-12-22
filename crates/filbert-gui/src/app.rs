@@ -9,7 +9,7 @@ use crate::secrets::{
     validate_loopback_url,
 };
 use crate::state::AppController;
-use chrono::Local;
+use jiff::tz::TimeZone;
 use filbert_core::appsweep::AppSweepScanResult;
 use filbert_core::config::{
     abbreviate_path, builtin_templates, AiProviderKind, FolderWatch, Rule, RuleOrigin,
@@ -644,7 +644,8 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
     let folder_group = adw::PreferencesGroup::new();
     let header_row = adw::ActionRow::builder()
         .title(&folder.name)
-        .subtitle(folder.path.to_string_lossy())
+        .subtitle(abbreviate_path(&folder.path))
+        .use_markup(false)
         .build();
     header_row.add_prefix(&gtk4::Image::from_icon_name(folder_symbolic_icon(
         &folder.name,
@@ -1213,7 +1214,7 @@ fn render_trash_view(ctx: &Rc<UiContext>) {
     stats_row.append(&make_stat_card("Total Size", &format_bytes(stats.total_bytes)));
     let oldest_str = stats
         .oldest_deleted_at
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
+        .map(|dt| dt.to_zoned_datetime(TimeZone::system()).strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "—".into());
     stats_row.append(&make_stat_card("Oldest Deleted", &oldest_str));
     ctx.content_host.append(&stats_row);
@@ -1662,8 +1663,8 @@ fn render_activity_view(ctx: &Rc<UiContext>) {
                         .unwrap_or_default();
                     let ts = entry
                         .timestamp
-                        .with_timezone(&Local)
-                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_zoned_datetime(TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S")
                         .to_string();
                     let title = format!("{fname}  —  {} → {}", entry.folder_name, entry.rule_name);
                     let sub = if let Some(err) = &entry.error {
