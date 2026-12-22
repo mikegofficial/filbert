@@ -367,45 +367,37 @@ fn validate_group(group: &ConditionGroup, path: &str, errors: &mut Vec<RuleValid
 fn validate_action(action: &Action, idx: usize, errors: &mut Vec<RuleValidationError>) {
     let loc = format!("action:{idx}");
     match action {
-        Action::Move { destination, .. } | Action::Copy { destination, .. } => {
-            if destination.as_os_str().is_empty() {
-                errors.push(RuleValidationError {
-                    location: loc,
-                    message: "Destination folder is required.".into(),
-                });
-            }
+        Action::Move { destination, .. } | Action::Copy { destination, .. }
+            if destination.as_os_str().is_empty() =>
+        {
+            errors.push(RuleValidationError {
+                location: loc,
+                message: "Destination folder is required.".into(),
+            });
         }
-        Action::Rename { pattern, .. } => {
-            if pattern.trim().is_empty() {
-                errors.push(RuleValidationError {
-                    location: loc,
-                    message: "Rename pattern cannot be empty.".into(),
-                });
-            }
+        Action::Rename { pattern, .. } if pattern.trim().is_empty() => {
+            errors.push(RuleValidationError {
+                location: loc,
+                message: "Rename pattern cannot be empty.".into(),
+            });
         }
-        Action::SortIntoSubfolder { pattern, .. } => {
-            if pattern.trim().is_empty() {
-                errors.push(RuleValidationError {
-                    location: loc,
-                    message: "Subfolder pattern cannot be empty.".into(),
-                });
-            }
+        Action::SortIntoSubfolder { pattern, .. } if pattern.trim().is_empty() => {
+            errors.push(RuleValidationError {
+                location: loc,
+                message: "Subfolder pattern cannot be empty.".into(),
+            });
         }
-        Action::RunShellScript { command } => {
-            if command.trim().is_empty() {
-                errors.push(RuleValidationError {
-                    location: loc,
-                    message: "Shell command cannot be empty.".into(),
-                });
-            }
+        Action::RunShellScript { command } if command.trim().is_empty() => {
+            errors.push(RuleValidationError {
+                location: loc,
+                message: "Shell command cannot be empty.".into(),
+            });
         }
-        Action::OpenWithApp { app } => {
-            if app.trim().is_empty() {
-                errors.push(RuleValidationError {
-                    location: loc,
-                    message: "Application command is required.".into(),
-                });
-            }
+        Action::OpenWithApp { app } if app.trim().is_empty() => {
+            errors.push(RuleValidationError {
+                location: loc,
+                message: "Application command is required.".into(),
+            });
         }
         _ => {}
     }

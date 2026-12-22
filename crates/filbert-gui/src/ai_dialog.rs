@@ -1063,7 +1063,7 @@ fn render_proposals_list(
     parent_win: &adw::ApplicationWindow,
     host: &gtk4::Box,
     proposals: Vec<SanitizedProposal>,
-    folder_path: &PathBuf,
+    folder_path: &std::path::Path,
     folder_name: &str,
     on_add_rule: Rc<dyn Fn(Rule)>,
 ) {
@@ -1119,7 +1119,7 @@ fn render_proposals_list(
             .collect::<Vec<_>>()
             .join("  •  ");
         let detail_lbl = gtk4::Label::builder()
-            .label(&format!("If {cond_summary}\nThen: {act_summary}"))
+            .label(format!("If {cond_summary}\nThen: {act_summary}"))
             .xalign(0.0)
             .wrap(true)
             .use_markup(false)
@@ -1171,7 +1171,7 @@ fn render_proposals_list(
         {
             let pwin = parent_win.clone();
             let rule_clone = prop.rule.clone();
-            let fpath = folder_path.clone();
+            let fpath = folder_path.to_path_buf();
             let fname = folder_name.to_string();
             let on_add = Rc::clone(&on_add_rule);
             let add_btn_ref = add_btn.clone();

@@ -17,6 +17,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev cmake pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run Clippy lints (zero warnings allowed)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
       - name: Verify filbert-daemon remains network-free, TLS-free, and keyring-free

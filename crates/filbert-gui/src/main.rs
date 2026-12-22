@@ -15,10 +15,8 @@ pub const APP_ID: &str = "io.github.mikegofficial.Filbert";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
-        if handle_cli(&args[1..]) {
-            return;
-        }
+    if args.len() > 1 && handle_cli(&args[1..]) {
+        return;
     }
 
     let application = adw::Application::builder().application_id(APP_ID).build();

@@ -56,10 +56,7 @@ impl StorePaths {
     }
 
     pub fn load_config(&self) -> Config {
-        match fs::read_to_string(&self.config_file) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Config::default(),
-        }
+        load_json_with_corrupt_backup(&self.config_file, "config")
     }
 
     pub fn save_config(&self, config: &Config) -> std::io::Result<()> {
@@ -68,15 +65,50 @@ impl StorePaths {
     }
 
     pub fn load_state(&self) -> AppState {
-        match fs::read_to_string(&self.state_file) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => AppState::default(),
-        }
+        load_json_with_corrupt_backup(&self.state_file, "state")
     }
 
     pub fn save_state(&self, state: &AppState) -> std::io::Result<()> {
         self.ensure_dirs()?;
         atomic_write_json(&self.state_file, state)
+    }
+}
+
+/// Parse a JSON file into `T`. If the file exists on disk and contains invalid JSON
+/// (e.g. a hand-edit typo), preserve a `.corrupt-<epoch>.bak` copy and log a warning
+/// before returning `T::default()` so subsequent saves never destroy user edits silently.
+fn load_json_with_corrupt_backup<T>(path: &Path, label: &str) -> T
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    let Ok(raw) = fs::read_to_string(path) else {
+        return T::default();
+    };
+    match serde_json::from_str::<T>(&raw) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            let epoch = Timestamp::now().as_second();
+            let fname = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("{label}.json"));
+            let backup = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!("{fname}.corrupt-{epoch}.bak"));
+            match fs::copy(path, &backup) {
+                Ok(_) => eprintln!(
+                    "filbert: invalid {label} JSON in {} ({e}); preserved backup at {} and loaded defaults.",
+                    path.display(),
+                    backup.display()
+                ),
+                Err(copy_err) => eprintln!(
+                    "filbert: invalid {label} JSON in {} ({e}); backup failed ({copy_err}), loaded defaults.",
+                    path.display()
+                ),
+            }
+            T::default()
+        }
     }
 }
 

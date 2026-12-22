@@ -1,28 +1,42 @@
-use jiff::Timestamp;
 use filbert_core::actions::send_notification;
 use filbert_core::appsweep::{scan_app_leftovers, trash_leftovers};
-use filbert_core::engine::{preview_folder, run_folder, FolderRunReport};
-use filbert_core::ipc::{DaemonStatus, IpcRequest, IpcResponse};
+use filbert_core::engine::{preview_folder, run_folder_settled, FolderRunReport};
+use filbert_core::ipc::{
+    send_request, DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_REQUEST_BYTES,
+};
 use filbert_core::store::{ActivityStatus, AppState, StorePaths};
 use filbert_core::trash::{empty_trash, scan_trash, sweep_trash, TrashPaths};
 use filbert_core::undo::apply_undo;
 use filbert_core::Config;
+use jiff::Timestamp;
+use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_IPC_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 
 extern "C" fn handle_signal(_: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+struct DaemonContext {
+    /// Short-held metadata lock (status, config/state snapshots, delta merges).
+    /// Never held across filesystem sweeps or external command execution.
+    shared: Mutex<SharedState>,
+    /// Serializes folder sweeps, trash sweeps, and undo mutations against each other
+    /// while leaving `GetStatus`, `Ping`, `GetActivity`, and `SetPaused` non-blocking.
+    sweep_gate: Mutex<()>,
 }
 
 struct SharedState {
@@ -92,107 +106,273 @@ impl SharedState {
             total_actions_session: self.total_actions_session,
         }
     }
+}
 
-    fn run_all_folders(&mut self, folder_id: Option<&str>) -> Vec<FolderRunReport> {
-        let mut reports = Vec::new();
-        let folders = self.config.folders.clone();
-        for folder in &folders {
-            if let Some(target_id) = folder_id {
-                if folder.id != target_id {
-                    continue;
-                }
-            } else if !folder.enabled {
+/// Run folder rules outside `shared` lock (serialized by `sweep_gate`), merging state deltas back atomically.
+fn execute_folder_sweep(
+    ctx: &DaemonContext,
+    folder_id: Option<&str>,
+    enforce_settle: bool,
+) -> Vec<FolderRunReport> {
+    let _gate = ctx.sweep_gate.lock().unwrap();
+    let folders = {
+        let guard = ctx.shared.lock().unwrap();
+        guard.config.folders.clone()
+    };
+
+    let mut reports = Vec::new();
+    let mut ran_any = false;
+
+    for folder_stub in &folders {
+        if let Some(target_id) = folder_id {
+            if folder_stub.id != target_id {
                 continue;
             }
-            if !folder.path.is_dir() {
-                continue;
-            }
-            let report = run_folder(folder, &self.config, &mut self.state, &self.trash);
-            self.total_actions_session += report.actions_executed as u64;
-            if report.matched_files > 0 {
-                self.recent_actions
-                    .insert(folder.path.clone(), Instant::now());
-            }
-            reports.push(report);
+        } else if !folder_stub.enabled {
+            continue;
         }
-        self.last_sweep_at = Some(Timestamp::now());
-        self.save_state();
-        reports
+        if !folder_stub.path.is_dir() {
+            continue;
+        }
+
+        // Snapshot latest config & counter baseline without holding `shared` during I/O.
+        let (folder, config_snap, trash_snap, mut local_state) = {
+            let guard = ctx.shared.lock().unwrap();
+            if folder_id.is_none() && guard.config.settings.paused {
+                break;
+            }
+            let Some(live_folder) = guard
+                .config
+                .folders
+                .iter()
+                .find(|f| f.id == folder_stub.id)
+                .cloned()
+            else {
+                continue;
+            };
+            if folder_id.is_none() && !live_folder.enabled {
+                continue;
+            }
+            let local = AppState {
+                activity: Vec::new(),
+                folder_counters: guard.state.folder_counters.clone(),
+                rule_match_counts: HashMap::new(),
+                file_last_matched: guard.state.file_last_matched.clone(),
+                app_sweep: Default::default(),
+            };
+            (
+                live_folder,
+                guard.config.clone(),
+                guard.trash.clone(),
+                local,
+            )
+        };
+
+        ran_any = true;
+        let report = run_folder_settled(
+            &folder,
+            &config_snap,
+            &mut local_state,
+            &trash_snap,
+            enforce_settle,
+        );
+
+        // Merge deltas back into `shared`.
+        {
+            let mut guard = ctx.shared.lock().unwrap();
+            for (fid, val) in local_state.folder_counters {
+                let entry = guard.state.folder_counters.entry(fid).or_insert(0);
+                if val > *entry {
+                    *entry = val;
+                }
+            }
+            for (rid, delta) in local_state.rule_match_counts {
+                *guard.state.rule_match_counts.entry(rid).or_insert(0) += delta;
+            }
+            for (key, ts) in local_state.file_last_matched {
+                match guard.state.file_last_matched.get(&key) {
+                    Some(prev) if *prev >= ts => {}
+                    _ => {
+                        guard.state.file_last_matched.insert(key, ts);
+                    }
+                }
+            }
+            if !local_state.activity.is_empty() {
+                let max_entries = guard.config.settings.max_activity_entries;
+                let mut merged = local_state.activity;
+                merged.append(&mut guard.state.activity);
+                if merged.len() > max_entries {
+                    merged.truncate(max_entries);
+                }
+                guard.state.activity = merged;
+            }
+            guard.total_actions_session += report.actions_executed as u64;
+            if report.matched_files > 0 {
+                guard.recent_actions.insert(folder.path, Instant::now());
+            }
+            guard.last_sweep_at = Some(Timestamp::now());
+            guard.save_state();
+        }
+
+        reports.push(report);
     }
 
-    fn run_periodic_maintenance(&mut self) {
-        self.maybe_reload_if_changed();
-        if self.config.settings.paused {
-            return;
-        }
+    if !ran_any {
+        let mut guard = ctx.shared.lock().unwrap();
+        guard.last_sweep_at = Some(Timestamp::now());
+    }
 
-        // Run folder rules for time/size based conditions (e.g. "older than 14 days").
-        self.run_all_folders(None);
+    reports
+}
 
-        // Check XDG Trash cleanup schedule.
-        if self.config.trash.enabled {
-            let interval = Duration::from_secs(self.config.trash.check_interval_mins.max(5) * 60);
-            let due = self
+/// Run periodic maintenance (folder sweeps, XDG Trash policy, App Sweep baseline) without
+/// holding `shared` across disk or subprocess work. Returns folder IDs that still have settling files.
+fn run_periodic_maintenance(ctx: &DaemonContext) -> (Vec<String>, u64) {
+    let (paused, settle_ms) = {
+        let mut guard = ctx.shared.lock().unwrap();
+        guard.maybe_reload_if_changed();
+        guard
+            .recent_actions
+            .retain(|_, ts| ts.elapsed() < Duration::from_secs(10));
+        (
+            guard.config.settings.paused,
+            guard.config.settings.settle_delay_ms,
+        )
+    };
+    if paused {
+        return (Vec::new(), settle_ms);
+    }
+
+    let reports = execute_folder_sweep(ctx, None, true);
+    let settling_ids: Vec<String> = reports
+        .into_iter()
+        .filter(|r| r.settling_files > 0)
+        .map(|r| r.folder_id)
+        .collect();
+
+    // Check XDG Trash cleanup schedule.
+    let trash_job = {
+        let mut guard = ctx.shared.lock().unwrap();
+        if guard.config.trash.enabled && !guard.config.settings.paused {
+            let interval = Duration::from_secs(guard.config.trash.check_interval_mins.max(5) * 60);
+            let due = guard
                 .last_trash_check
                 .map(|t| t.elapsed() >= interval)
                 .unwrap_or(true);
             if due {
-                self.last_trash_check = Some(Instant::now());
-                let rep = sweep_trash(&self.trash, &self.config.trash, false);
-                if rep.purged_count > 0 && self.config.trash.notify_on_purge {
-                    send_notification(
-                        "Filbert Trash Cleanup",
-                        &format!(
-                            "Removed {} item(s), freed {}",
-                            rep.purged_count,
-                            filbert_core::metadata::format_bytes(rep.reclaimed_bytes)
-                        ),
-                    );
-                }
-                self.config.trash.last_sweep_at = Some(Timestamp::now());
-                self.save_config();
-                self.last_config_mtime = fs::metadata(&self.paths.config_file)
-                    .and_then(|m| m.modified())
-                    .ok();
+                guard.last_trash_check = Some(Instant::now());
+                Some((guard.trash.clone(), guard.config.trash.clone()))
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
 
-        // Check App Sweep baseline for newly uninstalled apps (never auto-deletes!).
-        if self.config.app_sweep.enabled {
+    if let Some((trash_paths, trash_cfg)) = trash_job {
+        let _gate = ctx.sweep_gate.lock().unwrap();
+        let rep = sweep_trash(&trash_paths, &trash_cfg, false);
+        if rep.purged_count > 0 && trash_cfg.notify_on_purge {
+            send_notification(
+                "Filbert Trash Cleanup",
+                &format!(
+                    "Removed {} item(s), freed {}",
+                    rep.purged_count,
+                    filbert_core::metadata::format_bytes(rep.reclaimed_bytes)
+                ),
+            );
+        }
+        let mut guard = ctx.shared.lock().unwrap();
+        guard.config.trash.last_sweep_at = Some(Timestamp::now());
+        guard.save_config();
+        guard.last_config_mtime = fs::metadata(&guard.paths.config_file)
+            .and_then(|m| m.modified())
+            .ok();
+    }
+
+    // Check App Sweep baseline for newly uninstalled apps (never auto-deletes!).
+    let appsweep_job = {
+        let mut guard = ctx.shared.lock().unwrap();
+        if guard.config.app_sweep.enabled && !guard.config.settings.paused {
             let interval =
-                Duration::from_secs(self.config.app_sweep.check_interval_mins.max(10) * 60);
-            let due = self
+                Duration::from_secs(guard.config.app_sweep.check_interval_mins.max(10) * 60);
+            let due = guard
                 .last_appsweep_check
                 .map(|t| t.elapsed() >= interval)
                 .unwrap_or(true);
             if due {
-                self.last_appsweep_check = Some(Instant::now());
-                let res = scan_app_leftovers(&self.config.app_sweep, &self.state.app_sweep);
-                self.state.app_sweep = res.updated_snapshot;
-                self.save_state();
-                if !res.newly_removed_apps.is_empty() && self.config.app_sweep.notify_on_detect {
-                    let count = res.newly_removed_apps.len();
-                    let names: Vec<_> = res
-                        .newly_removed_apps
-                        .iter()
-                        .take(3)
-                        .map(|r| r.id.as_str())
-                        .collect();
-                    send_notification(
-                        "Filbert App Sweep",
-                        &format!(
-                            "Detected {count} removed app(s) ({}). Open Filbert to review leftovers.",
-                            names.join(", ")
-                        ),
-                    );
-                }
+                guard.last_appsweep_check = Some(Instant::now());
+                Some((
+                    guard.config.app_sweep.clone(),
+                    guard.state.app_sweep.clone(),
+                ))
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
 
-        // Prune old cooldown records.
-        self.recent_actions
-            .retain(|_, ts| ts.elapsed() < Duration::from_secs(10));
+    if let Some((app_cfg, prev_snap)) = appsweep_job {
+        let _gate = ctx.sweep_gate.lock().unwrap();
+        let res = scan_app_leftovers(&app_cfg, &prev_snap);
+        if !res.newly_removed_apps.is_empty() && app_cfg.notify_on_detect {
+            let count = res.newly_removed_apps.len();
+            let names: Vec<_> = res
+                .newly_removed_apps
+                .iter()
+                .take(3)
+                .map(|r| r.id.as_str())
+                .collect();
+            send_notification(
+                "Filbert App Sweep",
+                &format!(
+                    "Detected {count} removed app(s) ({}). Open Filbert to review leftovers.",
+                    names.join(", ")
+                ),
+            );
+        }
+        let mut guard = ctx.shared.lock().unwrap();
+        guard.state.app_sweep = res.updated_snapshot;
+        guard.save_state();
     }
+
+    (settling_ids, settle_ms)
+}
+
+fn bind_ipc_socket_secure(socket_path: &std::path::Path) -> Result<UnixListener, String> {
+    if socket_path.exists() {
+        if matches!(
+            send_request(socket_path, &IpcRequest::Ping),
+            Ok(IpcResponse::Pong)
+        ) {
+            return Err(format!(
+                "another filbert-daemon instance is already listening on {}",
+                socket_path.display()
+            ));
+        }
+        let _ = fs::remove_file(socket_path);
+    }
+    if let Some(parent) = socket_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Enforce 0o600 atomically at bind time via process umask before any threads are spawned.
+    let prev_umask = unsafe { libc::umask(0o177) };
+    let bind_res = UnixListener::bind(socket_path);
+    unsafe {
+        libc::umask(prev_umask);
+    }
+    let listener = bind_res.map_err(|e| {
+        format!(
+            "failed to bind IPC socket {}: {e}",
+            socket_path.display()
+        )
+    })?;
+    let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
+    let _ = listener.set_nonblocking(true);
+    Ok(listener)
 }
 
 fn main() {
@@ -214,24 +394,26 @@ fn main() {
         .ok();
     let trash = TrashPaths::default_xdg();
 
-    let shared = Arc::new(Mutex::new(SharedState {
-        config,
-        state,
-        paths: paths.clone(),
-        trash,
-        started_at: Instant::now(),
-        last_sweep_at: None,
-        last_trash_check: None,
-        last_appsweep_check: None,
-        last_config_mtime,
-        total_actions_session: 0,
-        watcher_reload: AtomicBool::new(false),
-        recent_actions: HashMap::new(),
-    }));
+    let ctx = Arc::new(DaemonContext {
+        shared: Mutex::new(SharedState {
+            config,
+            state,
+            paths: paths.clone(),
+            trash,
+            started_at: Instant::now(),
+            last_sweep_at: None,
+            last_trash_check: None,
+            last_appsweep_check: None,
+            last_config_mtime,
+            total_actions_session: 0,
+            watcher_reload: AtomicBool::new(false),
+            recent_actions: HashMap::new(),
+        }),
+        sweep_gate: Mutex::new(()),
+    });
 
     if once {
-        let mut guard = shared.lock().unwrap();
-        let reports = guard.run_all_folders(None);
+        let reports = execute_folder_sweep(&ctx, None, false);
         for r in reports {
             println!(
                 "{}: scanned={} matched={} acted={} errors={}",
@@ -241,36 +423,23 @@ fn main() {
         return;
     }
 
+    let handler = handle_signal as *const () as libc::sighandler_t;
     unsafe {
-        libc::signal(libc::SIGTERM, handle_signal as *const () as usize);
-        libc::signal(libc::SIGINT, handle_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGINT, handler);
     }
 
-    // Bind Unix domain socket for instant GUI/CLI IPC.
-    if paths.socket_path.exists() {
-        let _ = fs::remove_file(&paths.socket_path);
-    }
-    if let Some(parent) = paths.socket_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let listener = match UnixListener::bind(&paths.socket_path) {
-        Ok(l) => {
-            let _ = fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600));
-            let _ = l.set_nonblocking(true);
-            l
-        }
-        Err(e) => {
-            eprintln!(
-                "filbert-daemon: failed to bind IPC socket {}: {e}",
-                paths.socket_path.display()
-            );
+    let listener = match bind_ipc_socket_secure(&paths.socket_path) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("filbert-daemon: {msg}");
             std::process::exit(1);
         }
     };
 
     // Start IPC accept thread.
-    let ipc_shared = Arc::clone(&shared);
-    let ipc_handle = thread::spawn(move || run_ipc_loop(listener, ipc_shared));
+    let ipc_ctx = Arc::clone(&ctx);
+    let ipc_handle = thread::spawn(move || run_ipc_loop(listener, ipc_ctx));
 
     // Set up inotify filesystem watcher.
     let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
@@ -283,7 +452,7 @@ fn main() {
     .expect("failed to initialize inotify watcher");
 
     let mut watched_set: HashSet<PathBuf> = HashSet::new();
-    sync_watches(&shared, &mut watcher, &mut watched_set);
+    sync_watches(&ctx, &mut watcher, &mut watched_set);
 
     println!(
         "filbert-daemon started (pid={}, socket={})",
@@ -299,11 +468,11 @@ fn main() {
     while !SHUTDOWN.load(Ordering::SeqCst) {
         // Reload watches if config changed via IPC or disk edit.
         {
-            let mut guard = shared.lock().unwrap();
+            let mut guard = ctx.shared.lock().unwrap();
             guard.maybe_reload_if_changed();
             if guard.watcher_reload.swap(false, Ordering::SeqCst) {
                 drop(guard);
-                sync_watches(&shared, &mut watcher, &mut watched_set);
+                sync_watches(&ctx, &mut watcher, &mut watched_set);
             }
         }
 
@@ -311,9 +480,10 @@ fn main() {
         match fs_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Ok(event)) => {
                 if is_relevant_event(&event.kind) {
-                    let guard = shared.lock().unwrap();
+                    let guard = ctx.shared.lock().unwrap();
                     if !guard.config.settings.paused {
-                        let debounce = Duration::from_millis(guard.config.settings.debounce_ms.max(150));
+                        let debounce =
+                            Duration::from_millis(guard.config.settings.debounce_ms.max(150));
                         for p in &event.paths {
                             for folder in &guard.config.folders {
                                 if folder.enabled && p.starts_with(&folder.path) {
@@ -338,15 +508,30 @@ fn main() {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
 
-        // Flush debounced folder runs.
+        // Flush debounced folder runs without holding `shared` across disk/script work.
         if let Some(deadline) = debounce_deadline {
             if Instant::now() >= deadline {
                 let ids: Vec<String> = pending_folders.drain().collect();
                 debounce_deadline = None;
-                let mut guard = shared.lock().unwrap();
-                if !guard.config.settings.paused {
+                let (paused, settle_ms) = {
+                    let guard = ctx.shared.lock().unwrap();
+                    (
+                        guard.config.settings.paused,
+                        guard.config.settings.settle_delay_ms,
+                    )
+                };
+                if !paused {
+                    let mut retry_settle = false;
                     for id in ids {
-                        guard.run_all_folders(Some(&id));
+                        let reps = execute_folder_sweep(&ctx, Some(&id), true);
+                        if reps.iter().any(|r| r.settling_files > 0) {
+                            pending_folders.insert(id);
+                            retry_settle = true;
+                        }
+                    }
+                    if retry_settle {
+                        debounce_deadline =
+                            Some(Instant::now() + Duration::from_millis(settle_ms.max(250)));
                     }
                 }
             }
@@ -354,11 +539,24 @@ fn main() {
 
         // Periodic sweep for age/size conditions, Trash, and App Sweep.
         if Instant::now() >= next_sweep {
-            let interval_secs = {
-                let mut guard = shared.lock().unwrap();
-                guard.run_periodic_maintenance();
-                guard.config.settings.sweep_interval_secs.max(15)
-            };
+            let (settling_ids, settle_ms) = run_periodic_maintenance(&ctx);
+            if !settling_ids.is_empty() {
+                for id in settling_ids {
+                    pending_folders.insert(id);
+                }
+                if debounce_deadline.is_none() {
+                    debounce_deadline =
+                        Some(Instant::now() + Duration::from_millis(settle_ms.max(250)));
+                }
+            }
+            let interval_secs = ctx
+                .shared
+                .lock()
+                .unwrap()
+                .config
+                .settings
+                .sweep_interval_secs
+                .max(15);
             next_sweep = Instant::now() + Duration::from_secs(interval_secs);
         }
     }
@@ -371,17 +569,20 @@ fn main() {
 fn is_relevant_event(kind: &EventKind) -> bool {
     matches!(
         kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any
+        EventKind::Create(_)
+            | EventKind::Modify(_)
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Any
     )
 }
 
 fn sync_watches(
-    shared: &Arc<Mutex<SharedState>>,
+    ctx: &Arc<DaemonContext>,
     watcher: &mut RecommendedWatcher,
     watched_set: &mut HashSet<PathBuf>,
 ) {
     let desired: HashSet<PathBuf> = {
-        let guard = shared.lock().unwrap();
+        let guard = ctx.shared.lock().unwrap();
         guard
             .config
             .folders
@@ -404,12 +605,35 @@ fn sync_watches(
     }
 }
 
-fn run_ipc_loop(listener: UnixListener, shared: Arc<Mutex<SharedState>>) {
+struct IpcClientGuard;
+
+impl Drop for IpcClientGuard {
+    fn drop(&mut self) {
+        ACTIVE_IPC_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn run_ipc_loop(listener: UnixListener, ctx: Arc<DaemonContext>) {
     while !SHUTDOWN.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => {
-                let shared_c = Arc::clone(&shared);
-                thread::spawn(move || handle_client(stream, shared_c));
+            Ok((mut stream, _)) => {
+                let prev = ACTIVE_IPC_CLIENTS.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                    ACTIVE_IPC_CLIENTS.fetch_sub(1, Ordering::SeqCst);
+                    let busy = IpcResponse::Error {
+                        message: "Daemon IPC busy; please retry.".into(),
+                    };
+                    if let Ok(mut out) = serde_json::to_string(&busy) {
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    continue;
+                }
+                let ctx_c = Arc::clone(&ctx);
+                thread::spawn(move || {
+                    let _guard = IpcClientGuard;
+                    handle_client(stream, ctx_c);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(80));
@@ -421,22 +645,29 @@ fn run_ipc_loop(listener: UnixListener, shared: Arc<Mutex<SharedState>>) {
     }
 }
 
-fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) {
+fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Ok(read_clone) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(read_clone);
+    let mut reader = BufReader::new(read_clone.take((MAX_IPC_REQUEST_BYTES + 1) as u64));
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
         return;
     }
 
-    let resp = match serde_json::from_str::<IpcRequest>(&line) {
-        Ok(req) => dispatch_request(req, &shared),
-        Err(e) => IpcResponse::Error {
-            message: format!("Invalid request: {e}"),
-        },
+    let resp = if line.len() > MAX_IPC_REQUEST_BYTES {
+        IpcResponse::Error {
+            message: "IPC request exceeds 1 MiB safety limit.".into(),
+        }
+    } else {
+        match serde_json::from_str::<IpcRequest>(&line) {
+            Ok(req) => dispatch_request(req, &ctx),
+            Err(e) => IpcResponse::Error {
+                message: format!("Invalid request: {e}"),
+            },
+        }
     };
 
     if let Ok(mut out) = serde_json::to_string(&resp) {
@@ -447,15 +678,15 @@ fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) {
     }
 }
 
-fn dispatch_request(req: IpcRequest, shared: &Arc<Mutex<SharedState>>) -> IpcResponse {
+fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::GetStatus => {
-            let guard = shared.lock().unwrap();
+            let guard = ctx.shared.lock().unwrap();
             IpcResponse::Status(guard.status())
         }
         IpcRequest::SetPaused { paused } => {
-            let mut guard = shared.lock().unwrap();
+            let mut guard = ctx.shared.lock().unwrap();
             guard.config.settings.paused = paused;
             guard.save_config();
             guard.last_config_mtime = fs::metadata(&guard.paths.config_file)
@@ -464,21 +695,29 @@ fn dispatch_request(req: IpcRequest, shared: &Arc<Mutex<SharedState>>) -> IpcRes
             IpcResponse::Status(guard.status())
         }
         IpcRequest::ReloadConfig => {
-            let mut guard = shared.lock().unwrap();
+            let mut guard = ctx.shared.lock().unwrap();
             guard.reload_config_from_disk();
             IpcResponse::Status(guard.status())
         }
         IpcRequest::RunNow { folder_id } => {
-            let mut guard = shared.lock().unwrap();
-            let reports = guard.run_all_folders(folder_id.as_deref());
+            // Explicit manual RunNow processes immediately (`enforce_settle = false`).
+            let reports = execute_folder_sweep(ctx, folder_id.as_deref(), false);
             IpcResponse::RunReports(reports)
         }
         IpcRequest::PreviewFolder { folder_id } => {
-            let guard = shared.lock().unwrap();
-            match guard.config.folders.iter().find(|f| f.id == folder_id) {
-                Some(folder) => {
-                    let preview = preview_folder(folder, &guard.config, &guard.state);
-                    IpcResponse::Preview(preview)
+            let snap = {
+                let guard = ctx.shared.lock().unwrap();
+                guard
+                    .config
+                    .folders
+                    .iter()
+                    .find(|f| f.id == folder_id)
+                    .cloned()
+                    .map(|folder| (folder, guard.config.clone(), guard.state.clone()))
+            };
+            match snap {
+                Some((folder, cfg, st)) => {
+                    IpcResponse::Preview(preview_folder(&folder, &cfg, &st))
                 }
                 None => IpcResponse::Error {
                     message: "Folder not found.".into(),
@@ -486,54 +725,82 @@ fn dispatch_request(req: IpcRequest, shared: &Arc<Mutex<SharedState>>) -> IpcRes
             }
         }
         IpcRequest::ScanTrash => {
-            let guard = shared.lock().unwrap();
-            IpcResponse::TrashStats(scan_trash(&guard.trash))
+            let trash = ctx.shared.lock().unwrap().trash.clone();
+            IpcResponse::TrashStats(scan_trash(&trash))
         }
         IpcRequest::RunTrashSweep { dry_run } => {
-            let mut guard = shared.lock().unwrap();
-            let rep = sweep_trash(&guard.trash, &guard.config.trash, dry_run);
+            let _gate = ctx.sweep_gate.lock().unwrap();
+            let (trash, trash_cfg) = {
+                let guard = ctx.shared.lock().unwrap();
+                (guard.trash.clone(), guard.config.trash.clone())
+            };
+            let rep = sweep_trash(&trash, &trash_cfg, dry_run);
             if !dry_run {
+                let mut guard = ctx.shared.lock().unwrap();
                 guard.config.trash.last_sweep_at = Some(Timestamp::now());
                 guard.save_config();
+                guard.last_config_mtime = fs::metadata(&guard.paths.config_file)
+                    .and_then(|m| m.modified())
+                    .ok();
             }
             IpcResponse::TrashReport(rep)
         }
         IpcRequest::EmptyTrash => {
-            let guard = shared.lock().unwrap();
-            IpcResponse::TrashReport(empty_trash(&guard.trash))
+            let _gate = ctx.sweep_gate.lock().unwrap();
+            let trash = ctx.shared.lock().unwrap().trash.clone();
+            IpcResponse::TrashReport(empty_trash(&trash))
         }
         IpcRequest::ScanAppSweep => {
-            let mut guard = shared.lock().unwrap();
-            let res = scan_app_leftovers(&guard.config.app_sweep, &guard.state.app_sweep);
-            guard.state.app_sweep = res.updated_snapshot.clone();
-            guard.save_state();
+            let _gate = ctx.sweep_gate.lock().unwrap();
+            let (app_cfg, prev_snap) = {
+                let guard = ctx.shared.lock().unwrap();
+                (
+                    guard.config.app_sweep.clone(),
+                    guard.state.app_sweep.clone(),
+                )
+            };
+            let res = scan_app_leftovers(&app_cfg, &prev_snap);
+            {
+                let mut guard = ctx.shared.lock().unwrap();
+                guard.state.app_sweep = res.updated_snapshot.clone();
+                guard.save_state();
+            }
             IpcResponse::AppSweepScan(res)
         }
         IpcRequest::CleanAppSweep { paths } => {
-            let guard = shared.lock().unwrap();
-            IpcResponse::AppSweepClean(trash_leftovers(&paths, &guard.trash))
+            let _gate = ctx.sweep_gate.lock().unwrap();
+            let trash = ctx.shared.lock().unwrap().trash.clone();
+            IpcResponse::AppSweepClean(trash_leftovers(&paths, &trash))
         }
         IpcRequest::GetActivity { limit } => {
-            let guard = shared.lock().unwrap();
+            let guard = ctx.shared.lock().unwrap();
             let items = guard.state.activity.iter().take(limit).cloned().collect();
             IpcResponse::Activity(items)
         }
         IpcRequest::UndoEntry { entry_id } => {
-            let mut guard = shared.lock().unwrap();
-            let Some(pos) = guard.state.activity.iter().position(|e| e.id == entry_id) else {
-                return IpcResponse::Error {
-                    message: "Activity entry not found.".into(),
+            let _gate = ctx.sweep_gate.lock().unwrap();
+            let records = {
+                let guard = ctx.shared.lock().unwrap();
+                let Some(pos) = guard.state.activity.iter().position(|e| e.id == entry_id) else {
+                    return IpcResponse::Error {
+                        message: "Activity entry not found.".into(),
+                    };
                 };
+                if !guard.state.activity[pos].can_undo() {
+                    return IpcResponse::Error {
+                        message: "This entry cannot be undone.".into(),
+                    };
+                }
+                guard.state.activity[pos].undo_records.clone()
             };
-            if !guard.state.activity[pos].can_undo() {
-                return IpcResponse::Error {
-                    message: "This entry cannot be undone.".into(),
-                };
-            }
-            let records = guard.state.activity[pos].undo_records.clone();
             let rep = apply_undo(&records);
-            guard.state.activity[pos].status = ActivityStatus::Undone;
-            guard.save_state();
+            {
+                let mut guard = ctx.shared.lock().unwrap();
+                if let Some(entry) = guard.state.activity.iter_mut().find(|e| e.id == entry_id) {
+                    entry.status = ActivityStatus::Undone;
+                    guard.save_state();
+                }
+            }
             IpcResponse::Undo(rep)
         }
         IpcRequest::Shutdown => {

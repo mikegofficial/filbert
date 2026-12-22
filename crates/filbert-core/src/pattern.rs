@@ -52,6 +52,7 @@ pub struct CompiledPattern {
 /// - `{date:%Y-%m-%d}` -> regex built from strftime tokens
 /// - `{?name:token}` -> named capture group using any built-in token or raw regex
 /// - `*` outside braces -> `.*?`
+///
 /// All other characters are escaped literally so `.`, `(`, `[` work safely.
 pub fn compile_match_pattern(pattern: &str) -> Result<CompiledPattern, String> {
     compile_match_pattern_opts(pattern, false, true)

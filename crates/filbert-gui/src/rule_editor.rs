@@ -10,8 +10,10 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+type RebuildFn = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// Opens the Hazel-inspired modal Rule Editor window with nested All/Any/None condition groups,
 /// clickable pattern token chips, full action configuration, validation banners, and live preview.
@@ -175,9 +177,9 @@ pub fn open_rule_editor<F>(
     win.set_content(Some(&outer));
 
     // Shared rebuilders using Weak-safe Rc closures.
-    let render_preview_fn: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-    let render_conds_fn: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-    let render_acts_fn: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let render_preview_fn: RebuildFn = Rc::new(RefCell::new(None));
+    let render_conds_fn: RebuildFn = Rc::new(RefCell::new(None));
+    let render_acts_fn: RebuildFn = Rc::new(RefCell::new(None));
 
     // Preview renderer
     {
@@ -520,8 +522,8 @@ fn build_group_widget(
     rule_rc: &Rc<RefCell<Rule>>,
     path: Vec<usize>,
     is_root: bool,
-    render_conds_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-    render_prev_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    render_conds_ref: RebuildFn,
+    render_prev_ref: RebuildFn,
 ) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     card.add_css_class("condition-group-card");
@@ -668,8 +670,8 @@ fn build_condition_row(
     rule_rc: &Rc<RefCell<Rule>>,
     path: Vec<usize>,
     cond: Condition,
-    render_conds_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-    render_prev_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    render_conds_ref: RebuildFn,
+    render_prev_ref: RebuildFn,
 ) -> gtk4::Box {
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -959,8 +961,8 @@ fn build_action_card(
     idx: usize,
     total: usize,
     win_weak: glib::WeakRef<adw::Window>,
-    render_acts_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-    render_prev_ref: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    render_acts_ref: RebuildFn,
+    render_prev_ref: RebuildFn,
 ) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     card.add_css_class("action-card");
@@ -1469,8 +1471,8 @@ fn remove_node_at(root: &mut ConditionGroup, path: &[usize]) {
 }
 
 fn trigger_rebuild(
-    primary: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
-    preview: &Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+    primary: &RebuildFn,
+    preview: &RebuildFn,
 ) {
     if let Some(f) = primary.borrow().as_ref() {
         f();
@@ -1486,7 +1488,7 @@ fn clear_box(b: &gtk4::Box) {
     }
 }
 
-fn pick_sample_file(dir: &PathBuf) -> Option<PathBuf> {
+fn pick_sample_file(dir: &Path) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.filter_map(|e| e.ok()) {
         let p = entry.path();

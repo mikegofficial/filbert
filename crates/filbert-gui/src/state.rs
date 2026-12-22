@@ -99,9 +99,7 @@ impl AppController {
             .and_then(|p| p.parent().map(|d| d.join("filbert-daemon")))
             .filter(|p| p.exists())
             .unwrap_or_else(|| PathBuf::from("filbert-daemon"));
-        Command::new(&daemon_bin)
-            .spawn()
-            .map(|_| ())
+        filbert_core::metadata::spawn_and_reap(Command::new(&daemon_bin))
             .map_err(|e| format!("Could not start {}: {e}", daemon_bin.display()))
     }
 

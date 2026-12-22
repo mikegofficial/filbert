@@ -154,12 +154,17 @@ pub fn apply_undo(records: &[UndoRecord]) -> UndoReport {
     UndoReport { reverted, warnings }
 }
 
-/// Move a file or directory across filesystems safely (rename first, fallback copy+remove).
+/// Move a file, symlink, or directory across filesystems safely (rename first, fallback copy+remove).
 pub fn move_path_any_fs(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            if from.is_dir() {
+            let ft = fs::symlink_metadata(from)?.file_type();
+            if ft.is_symlink() {
+                let target = fs::read_link(from)?;
+                std::os::unix::fs::symlink(target, to)?;
+                fs::remove_file(from)?;
+            } else if ft.is_dir() {
                 copy_dir_recursive(from, to)?;
                 fs::remove_dir_all(from)?;
             } else {
@@ -172,15 +177,36 @@ pub fn move_path_any_fs(from: &std::path::Path, to: &std::path::Path) -> std::io
     }
 }
 
+/// Recursively copy a directory without following symlinks (recreating symlinks verbatim
+/// and bounding recursion depth to prevent pathological nesting).
 pub fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    copy_dir_recursive_bounded(from, to, 0)
+}
+
+fn copy_dir_recursive_bounded(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    depth: u32,
+) -> std::io::Result<()> {
+    const MAX_COPY_DEPTH: u32 = 64;
+    if depth > MAX_COPY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Directory nesting exceeds 64-level safety limit",
+        ));
+    }
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if src.is_dir() {
-            copy_dir_recursive(&src, &dst)?;
-        } else {
+        if ft.is_symlink() {
+            let target = fs::read_link(&src)?;
+            std::os::unix::fs::symlink(target, &dst)?;
+        } else if ft.is_dir() {
+            copy_dir_recursive_bounded(&src, &dst, depth + 1)?;
+        } else if ft.is_file() {
             fs::copy(&src, &dst)?;
         }
     }

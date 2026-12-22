@@ -71,6 +71,8 @@ pub struct FolderRunReport {
     pub matched_files: usize,
     pub actions_executed: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub settling_files: usize,
 }
 
 /// Evaluate a single rule against `meta`, returning condition traces and extracted captures.
@@ -347,14 +349,17 @@ fn eval_condition(
             } else if cond.value.trim().is_empty() {
                 (false, "(empty script)".into(), Some("Empty command".into()))
             } else {
-                match Command::new("sh")
-                    .arg("-c")
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c")
                     .arg(&cond.value)
                     .env("FILBERT_FILE", &meta.path)
                     .env("FILBERT_NAME", &meta.full_name)
-                    .env("FILBERT_EXT", &meta.extension)
-                    .output()
-                {
+                    .env("FILBERT_EXT", &meta.extension);
+                match crate::metadata::run_command_with_timeout(
+                    cmd,
+                    std::time::Duration::from_secs(15),
+                    64 * 1024,
+                ) {
                     Ok(out) => {
                         let code = out.status.code().unwrap_or(-1);
                         let ok = match cond.operator {
@@ -624,15 +629,50 @@ pub fn preview_folder(
 }
 
 /// Execute all enabled rules for a single watched folder, updating `state` with activity & undo info.
+/// Execute all enabled rules for a single watched folder immediately (used by `RunNow` and CLI `--once`).
 pub fn run_folder(
     folder: &FolderWatch,
     config: &Config,
     state: &mut AppState,
     trash: &TrashPaths,
 ) -> FolderRunReport {
-    run_folder_at_depth(folder, &folder.path, 0, 3, config, state, trash)
+    run_folder_settled(folder, config, state, trash, false)
 }
 
+/// Execute all enabled rules for a watched folder, optionally deferring files whose `mtime`
+/// is newer than `config.settings.settle_delay_ms` so active non-browser writes (`scp`, `rsync`,
+/// screen recordings) are not moved mid-write during background daemon sweeps.
+pub fn run_folder_settled(
+    folder: &FolderWatch,
+    config: &Config,
+    state: &mut AppState,
+    trash: &TrashPaths,
+    enforce_settle: bool,
+) -> FolderRunReport {
+    run_folder_at_depth(folder, &folder.path, 0, 3, config, state, trash, enforce_settle)
+}
+
+fn is_file_still_settling(path: &Path, settle_delay_ms: u64) -> bool {
+    if settle_delay_ms == 0 {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age < std::time::Duration::from_millis(settle_delay_ms),
+        // Clock skew slightly in the future: treat as settled rather than stalling forever.
+        Err(_) => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_folder_at_depth(
     folder: &FolderWatch,
     dir: &Path,
@@ -641,6 +681,7 @@ fn run_folder_at_depth(
     config: &Config,
     state: &mut AppState,
     trash: &TrashPaths,
+    enforce_settle: bool,
 ) -> FolderRunReport {
     let mut report = FolderRunReport {
         folder_id: folder.id.clone(),
@@ -649,6 +690,7 @@ fn run_folder_at_depth(
         matched_files: 0,
         actions_executed: 0,
         errors: 0,
+        settling_files: 0,
     };
 
     if !dir.is_dir() {
@@ -665,16 +707,32 @@ fn run_folder_at_depth(
         if is_globally_ignored(&path, &config.settings.ignore_patterns) {
             continue;
         }
+        if enforce_settle && is_file_still_settling(&path, config.settings.settle_delay_ms) {
+            report.settling_files += 1;
+            continue;
+        }
         report.scanned_files += 1;
-        let outcome = process_single_path(folder, &path, depth, max_depth, config, state, trash);
+        let outcome = process_single_path(
+            folder,
+            &path,
+            depth,
+            max_depth,
+            config,
+            state,
+            trash,
+            enforce_settle,
+        );
+        report.scanned_files += outcome.scanned_files;
         report.matched_files += outcome.matched_files;
         report.actions_executed += outcome.actions_executed;
         report.errors += outcome.errors;
+        report.settling_files += outcome.settling_files;
     }
 
     report
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_single_path(
     folder: &FolderWatch,
     initial_path: &Path,
@@ -683,6 +741,7 @@ fn process_single_path(
     config: &Config,
     state: &mut AppState,
     trash: &TrashPaths,
+    enforce_settle: bool,
 ) -> FolderRunReport {
     let mut report = FolderRunReport {
         folder_id: folder.id.clone(),
@@ -691,6 +750,7 @@ fn process_single_path(
         matched_files: 0,
         actions_executed: 0,
         errors: 0,
+        settling_files: 0,
     };
 
     let mut current_path = initial_path.to_path_buf();
@@ -752,7 +812,15 @@ fn process_single_path(
             );
         }
 
-        if outcome.descend_subfolders && depth < max_depth.min(rule.max_subfolder_depth) {
+        // Never follow a directory symlink when descending into subfolders.
+        let is_real_dir = fs::symlink_metadata(&outcome.final_path)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+
+        if outcome.descend_subfolders
+            && is_real_dir
+            && depth < max_depth.min(rule.max_subfolder_depth)
+        {
             let sub = run_folder_at_depth(
                 folder,
                 &outcome.final_path,
@@ -761,11 +829,13 @@ fn process_single_path(
                 config,
                 state,
                 trash,
+                enforce_settle,
             );
             report.scanned_files += sub.scanned_files;
             report.matched_files += sub.matched_files;
             report.actions_executed += sub.actions_executed;
             report.errors += sub.errors;
+            report.settling_files += sub.settling_files;
         }
 
         current_path = outcome.final_path;
@@ -922,5 +992,160 @@ mod tests {
         assert!(!watch_dir.join("dup.txt").exists());
         assert!(dest_dir.join("dup.txt").exists());
         assert!(trash.files.join("dup.txt").exists());
+    }
+
+    #[test]
+    fn settle_delay_skips_fresh_writes_until_settled() {
+        let tmp = tempdir().unwrap();
+        let watch_dir = tmp.path().join("Watch");
+        let trash = TrashPaths::from_root(tmp.path().join("Trash"));
+        fs::create_dir_all(&watch_dir).unwrap();
+
+        let active_file = watch_dir.join("recording.mp4");
+        fs::write(&active_file, b"partial chunk").unwrap();
+
+        let rule = Rule {
+            id: "r_settle".into(),
+            name: "Sort Videos".into(),
+            enabled: true,
+            description: String::new(),
+            max_subfolder_depth: 1,
+            origin: crate::config::RuleOrigin::User,
+            ai_confirmed: false,
+            root_group: ConditionGroup::new(
+                MatchMode::All,
+                vec![ConditionNode::Leaf(Condition::new(
+                    ConditionTarget::Extension,
+                    Operator::Is,
+                    "mp4",
+                ))],
+            ),
+            actions: vec![Action::SortIntoSubfolder {
+                pattern: "Videos".into(),
+                collision: CollisionPolicy::Rename,
+            }],
+        };
+        let folder = FolderWatch {
+            id: "f_settle".into(),
+            name: "Watch".into(),
+            path: watch_dir.clone(),
+            enabled: true,
+            rules: vec![rule],
+        };
+        let mut cfg = Config::default();
+        cfg.settings.notifications_enabled = false;
+        cfg.settings.settle_delay_ms = 5_000;
+        let mut state = AppState::default();
+
+        // With enforce_settle = true, a just-modified file is deferred.
+        let rep1 = run_folder_settled(&folder, &cfg, &mut state, &trash, true);
+        assert_eq!(rep1.settling_files, 1);
+        assert_eq!(rep1.actions_executed, 0);
+        assert!(active_file.exists());
+
+        // Explicit RunNow (`run_folder`) or settle_delay_ms = 0 processes immediately.
+        let rep2 = run_folder(&folder, &cfg, &mut state, &trash);
+        assert_eq!(rep2.actions_executed, 1);
+        assert!(watch_dir.join("Videos/recording.mp4").exists());
+    }
+
+    #[test]
+    fn corrupt_config_json_creates_backup_instead_of_silent_loss() {
+        use crate::store::StorePaths;
+        let tmp = tempdir().unwrap();
+        let paths = StorePaths::for_base(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        let bad_json = "{ \"version\": 1, trailing_typo! }";
+        fs::write(&paths.config_file, bad_json).unwrap();
+
+        let loaded = paths.load_config();
+        assert_eq!(loaded.version, 1);
+
+        let backups: Vec<_> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(backups[0].path()).unwrap(), bad_json);
+    }
+
+    #[test]
+    fn copy_dir_recursive_preserves_symlinks_without_looping() {
+        use crate::undo::copy_dir_recursive;
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src_dir");
+        let dst = tmp.path().join("dst_dir");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("hello.txt"), b"hello").unwrap();
+        // Self-referential symlink loop inside `src`:
+        std::os::unix::fs::symlink(".", src.join("self_loop")).unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"hello");
+        let link_meta = fs::symlink_metadata(dst.join("self_loop")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(dst.join("self_loop")).unwrap(),
+            Path::new(".")
+        );
+    }
+
+    #[test]
+    fn extract_archive_skips_tar_symlinks_and_extracts_regular_files() {
+        use crate::actions::extract_archive;
+        let tmp = tempdir().unwrap();
+        let tar_path = tmp.path().join("bundle.tar");
+        {
+            let f = fs::File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(f);
+
+            let data = b"safe payload";
+            let mut reg_hdr = tar::Header::new_gnu();
+            reg_hdr.set_size(data.len() as u64);
+            reg_hdr.set_mode(0o644);
+            reg_hdr.set_cksum();
+            builder
+                .append_data(&mut reg_hdr, "subdir/safe.txt", &data[..])
+                .unwrap();
+
+            let mut sym_hdr = tar::Header::new_gnu();
+            sym_hdr.set_entry_type(tar::EntryType::Symlink);
+            sym_hdr.set_size(0);
+            sym_hdr.set_mode(0o777);
+            sym_hdr.set_cksum();
+            builder
+                .append_link(&mut sym_hdr, "subdir/escape_link", "/etc/passwd")
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+
+        let out_dir = extract_archive(&tar_path).unwrap();
+        assert_eq!(
+            fs::read(out_dir.join("subdir/safe.txt")).unwrap(),
+            b"safe payload"
+        );
+        assert!(fs::symlink_metadata(out_dir.join("subdir/escape_link")).is_err());
+    }
+
+    #[test]
+    fn timed_command_kills_hung_process_group() {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 30");
+        let start = std::time::Instant::now();
+        let res = crate::metadata::run_command_with_timeout(
+            cmd,
+            std::time::Duration::from_millis(120),
+            1024,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
     }
 }

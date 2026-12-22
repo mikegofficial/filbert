@@ -440,8 +440,8 @@ pub fn execute_actions(
                 }
             },
             Action::RunShellScript { command } => {
-                let status = Command::new("sh")
-                    .arg("-c")
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c")
                     .arg(command)
                     .env("FILBERT_FILE", &current_path)
                     .env("FILBERT_NAME", &meta.full_name)
@@ -451,8 +451,12 @@ pub fn execute_actions(
                         "FILBERT_DIR",
                         current_path.parent().unwrap_or_else(|| Path::new(".")),
                     )
-                    .env("FILBERT_RULE", ctx.rule_name)
-                    .output();
+                    .env("FILBERT_RULE", ctx.rule_name);
+                let status = crate::metadata::run_command_with_timeout(
+                    cmd,
+                    Duration::from_secs(30),
+                    64 * 1024,
+                );
                 match status {
                     Ok(out) if out.status.success() => {
                         summaries.push("Ran shell script".into());
@@ -467,15 +471,16 @@ pub fn execute_actions(
                         break;
                     }
                     Err(e) => {
-                        error = Some(format!("Failed to launch shell script: {e}"));
+                        error = Some(format!("Shell script failed: {e}"));
                         break;
                     }
                 }
             }
             Action::OpenWithDefault => {
-                let res = Command::new("xdg-open").arg(&current_path).spawn();
-                match res {
-                    Ok(_) => summaries.push("Opened with default app".into()),
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(&current_path);
+                match crate::metadata::spawn_and_reap(cmd) {
+                    Ok(()) => summaries.push("Opened with default app".into()),
                     Err(e) => {
                         error = Some(format!("xdg-open failed: {e}"));
                         break;
@@ -483,9 +488,10 @@ pub fn execute_actions(
                 }
             }
             Action::OpenWithApp { app } => {
-                let res = Command::new(app).arg(&current_path).spawn();
-                match res {
-                    Ok(_) => summaries.push(format!("Opened with {app}")),
+                let mut cmd = Command::new(app);
+                cmd.arg(&current_path);
+                match crate::metadata::spawn_and_reap(cmd) {
+                    Ok(()) => summaries.push(format!("Opened with {app}")),
                     Err(e) => {
                         error = Some(format!("Failed to open with {app}: {e}"));
                         break;
@@ -820,7 +826,81 @@ fn create_archive(src: &Path, format: ArchiveFormat) -> io::Result<PathBuf> {
     Ok(out_path)
 }
 
-fn extract_archive(src: &Path) -> io::Result<PathBuf> {
+pub const MAX_EXTRACT_ENTRIES: usize = 10_000;
+pub const MAX_EXTRACT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB uncompressed cap
+
+fn sanitize_archive_entry_relpath(raw: &Path) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn copy_capped_archive_entry<R: Read>(
+    reader: R,
+    target: &Path,
+    total_bytes: &mut u64,
+) -> io::Result<()> {
+    let remaining = MAX_EXTRACT_TOTAL_BYTES.saturating_sub(*total_bytes);
+    let mut out = fs::File::create(target)?;
+    let mut limited = reader.take(remaining.saturating_add(1));
+    let written = io::copy(&mut limited, &mut out)?;
+    *total_bytes = total_bytes.saturating_add(written);
+    if *total_bytes > MAX_EXTRACT_TOTAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Archive exceeds 1 GiB uncompressed extraction safety limit",
+        ));
+    }
+    Ok(())
+}
+
+fn unpack_tar_bounded<R: Read>(archive: &mut tar::Archive<R>, out_dir: &Path) -> io::Result<()> {
+    let mut total_bytes = 0u64;
+    let mut count = 0usize;
+    for entry_res in archive.entries()? {
+        count += 1;
+        if count > MAX_EXTRACT_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Archive exceeds {MAX_EXTRACT_ENTRIES}-entry safety limit"),
+            ));
+        }
+        let entry = entry_res?;
+        let entry_type = entry.header().entry_type();
+        // Skip symlinks, hardlinks, FIFOs, and device nodes so extracted trees stay inert.
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            continue;
+        }
+        let entry_path = entry.path()?.into_owned();
+        let Some(rel) = sanitize_archive_entry_relpath(&entry_path) else {
+            continue;
+        };
+        let target = out_dir.join(rel);
+        if entry_type.is_dir() {
+            fs::create_dir_all(&target)?;
+        } else if entry_type.is_file() {
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(p)?;
+            }
+            copy_capped_archive_entry(entry, &target, &mut total_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_archive(src: &Path) -> io::Result<PathBuf> {
     let parent = src.parent().unwrap_or_else(|| Path::new("."));
     let full = src
         .file_name()
@@ -832,45 +912,60 @@ fn extract_archive(src: &Path) -> io::Result<PathBuf> {
     let out_dir = unique_path(&parent.join(&stem));
     fs::create_dir_all(&out_dir)?;
 
-    match ext_lower.as_str() {
+    let res: io::Result<()> = (|| match ext_lower.as_str() {
         "zip" => {
             let file = fs::File::open(src)?;
             let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+            if archive.len() > MAX_EXTRACT_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Archive exceeds {MAX_EXTRACT_ENTRIES}-entry safety limit"),
+                ));
+            }
+            let mut total_bytes = 0u64;
             for i in 0..archive.len() {
-                let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+                let entry = archive.by_index(i).map_err(io::Error::other)?;
+                if entry.is_symlink() {
+                    continue;
+                }
                 let Some(enclosed) = entry.enclosed_name() else {
                     continue;
                 };
-                let target = out_dir.join(enclosed);
+                let Some(rel) = sanitize_archive_entry_relpath(&enclosed) else {
+                    continue;
+                };
+                let target = out_dir.join(rel);
                 if entry.is_dir() {
                     fs::create_dir_all(&target)?;
                 } else {
                     if let Some(p) = target.parent() {
                         fs::create_dir_all(p)?;
                     }
-                    let mut out = fs::File::create(&target)?;
-                    io::copy(&mut entry, &mut out)?;
+                    copy_capped_archive_entry(entry, &target, &mut total_bytes)?;
                 }
             }
+            Ok(())
         }
         "tar.gz" | "tgz" => {
             let file = fs::File::open(src)?;
             let dec = GzDecoder::new(file);
             let mut archive = tar::Archive::new(dec);
-            archive.unpack(&out_dir)?;
+            unpack_tar_bounded(&mut archive, &out_dir)
         }
         "tar" => {
             let file = fs::File::open(src)?;
             let mut archive = tar::Archive::new(file);
-            archive.unpack(&out_dir)?;
+            unpack_tar_bounded(&mut archive, &out_dir)
         }
-        _ => {
-            let _ = fs::remove_dir_all(&out_dir);
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("Unsupported archive format: .{ext_lower}"),
-            ));
-        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Unsupported archive format: .{ext_lower}"),
+        )),
+    })();
+
+    if let Err(e) = res {
+        let _ = fs::remove_dir_all(&out_dir);
+        return Err(e);
     }
 
     Ok(out_dir)
@@ -878,10 +973,10 @@ fn extract_archive(src: &Path) -> io::Result<PathBuf> {
 
 /// Send a non-blocking Freedesktop desktop notification via `notify-send`.
 pub fn send_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .arg("--app-name=Filbert")
+    let mut cmd = Command::new("notify-send");
+    cmd.arg("--app-name=Filbert")
         .arg("--icon=io.github.mikegofficial.Filbert")
         .arg(title)
-        .arg(body)
-        .spawn();
+        .arg(body);
+    let _ = crate::metadata::spawn_and_reap(cmd);
 }

@@ -658,9 +658,11 @@ mod tests {
 
     #[test]
     fn claude_payload_uses_output_config_and_omits_temperature() {
-        let mut s = AiSettings::default();
-        s.provider = AiProviderKind::Anthropic;
-        s.anthropic_model = "claude-haiku-5-5".into();
+        let s = AiSettings {
+            provider: AiProviderKind::Anthropic,
+            anthropic_model: "claude-haiku-5-5".into(),
+            ..Default::default()
+        };
         let payload = build_request_payload(
             &s,
             &AiPromptKind::DescribeRule {
@@ -703,10 +705,12 @@ mod tests {
         let chat_body = br#"{"message":{"content":"{\"proposals\":[]}"}}"#.to_vec();
         let (base_chat, rx) =
             spawn_one_shot_server("200 OK", "Content-Type: application/json\r\n", chat_body);
-        let mut s = AiSettings::default();
-        s.provider = AiProviderKind::Ollama;
-        s.ollama_url = base_chat;
-        s.ollama_model = "gemma4:12b".into();
+        let s = AiSettings {
+            provider: AiProviderKind::Ollama,
+            ollama_url: base_chat,
+            ollama_model: "gemma4:12b".into(),
+            ..Default::default()
+        };
         let payload = build_request_payload(
             &s,
             &AiPromptKind::DescribeRule {
@@ -738,10 +742,12 @@ mod tests {
             br#"{"choices":[{"message":{"content":"{\"proposals\":[]}"}}]}"#.to_vec();
         let (base_chat, _) =
             spawn_one_shot_server("200 OK", "Content-Type: application/json\r\n", chat_body);
-        let mut s = AiSettings::default();
-        s.provider = AiProviderKind::OpenAiLocal;
-        s.local_openai_url = base_chat;
-        s.local_openai_model = "qwen3-8b-q4".into();
+        let s = AiSettings {
+            provider: AiProviderKind::OpenAiLocal,
+            local_openai_url: base_chat,
+            local_openai_model: "qwen3-8b-q4".into(),
+            ..Default::default()
+        };
         let payload = build_request_payload(
             &s,
             &AiPromptKind::DescribeRule {
@@ -762,10 +768,12 @@ mod tests {
             "Location: https://evil.example.com/\r\n",
             Vec::new(),
         );
-        let mut s = AiSettings::default();
-        s.provider = AiProviderKind::Ollama;
-        s.ollama_url = base_redir;
-        s.ollama_model = "gemma4:12b".into();
+        let mut s = AiSettings {
+            provider: AiProviderKind::Ollama,
+            ollama_url: base_redir,
+            ollama_model: "gemma4:12b".into(),
+            ..Default::default()
+        };
         let payload = build_request_payload(
             &s,
             &AiPromptKind::DescribeRule {

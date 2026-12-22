@@ -204,7 +204,7 @@ pub fn scan_app_leftovers(
         detected_removed: all_removed,
     };
 
-    findings.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    findings.sort_by_key(|f| std::cmp::Reverse(f.total_bytes));
     let total_bytes = findings.iter().map(|f| f.total_bytes).sum();
 
     AppSweepScanResult {
@@ -315,7 +315,7 @@ fn find_matching_xdg_dirs(home: &Path, app_id: &str) -> Vec<AppSweepLeftover> {
                 continue;
             }
             let lower = name.to_lowercase();
-            if needles.iter().any(|n| lower == *n) {
+            if needles.contains(&lower) {
                 let sz = dir_or_file_size(&p);
                 out.push(AppSweepLeftover {
                     path: p,

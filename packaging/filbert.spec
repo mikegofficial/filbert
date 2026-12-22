@@ -33,7 +33,7 @@ Undo/Revert activity history, XDG Trash auto-cleanup, and Linux App Sweep.
 %autosetup
 
 %build
-cargo build --release --workspace
+cargo build --release --workspace --locked
 
 %install
 install -Dm755 target/release/filbert %{buildroot}%{_bindir}/filbert
@@ -44,6 +44,12 @@ install -Dm644 data/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.p
 install -Dm644 data/io.github.mikegofficial.Filbert.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.mikegofficial.Filbert.metainfo.xml
 install -Dm644 data/filbert.service %{buildroot}%{_userunitdir}/filbert.service
 sed -i 's|%h/.local/bin/filbert-daemon|%{_bindir}/filbert-daemon|g' %{buildroot}%{_userunitdir}/filbert.service
+
+%post
+%systemd_user_post filbert.service
+
+%preun
+%systemd_user_preun filbert.service
 
 %files
 %license LICENSE

@@ -58,7 +58,11 @@ pub enum IpcResponse {
     Error { message: String },
 }
 
+pub const MAX_IPC_REQUEST_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_IPC_RESPONSE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+
 pub fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
+    use std::io::Read;
     let mut stream = UnixStream::connect(socket_path)
         .map_err(|e| format!("Daemon not reachable ({}): {e}", socket_path.display()))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -71,7 +75,7 @@ pub fn send_request(socket_path: &Path, req: &IpcRequest) -> Result<IpcResponse,
         .map_err(|e| format!("IPC write error: {e}"))?;
     stream.flush().map_err(|e| e.to_string())?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_IPC_RESPONSE_BYTES));
     let mut reply = String::new();
     reader
         .read_line(&mut reply)

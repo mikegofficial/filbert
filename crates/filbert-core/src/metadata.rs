@@ -275,24 +275,114 @@ impl FileMetadata {
     }
 }
 
+/// Output of a subprocess executed under a strict wall-clock timeout and byte cap.
+pub struct TimedCommandOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Spawn a fire-and-forget child process (`notify-send`, `xdg-open`, `filbert-daemon`)
+/// with stdio detached and reap its exit status on a lightweight background waiter thread
+/// so long-running processes never accumulate `<defunct>` zombies.
+pub fn spawn_and_reap(mut cmd: std::process::Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Run `cmd` in its own Unix process group with bounded `stdout`/`stderr` pipes and
+/// a wall-clock `timeout`. On timeout, kills the entire process group (`SIGKILL`) and
+/// reaps the child before returning `ErrorKind::TimedOut`.
+pub fn run_command_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+) -> std::io::Result<TimedCommandOutput> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(max_stdout_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(TimedCommandOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None if Instant::now() >= deadline => {
+                if pgid > 0 {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Command timed out after {}s", timeout.as_secs().max(1)),
+                ));
+            }
+            None => {
+                let step = if start.elapsed() < Duration::from_millis(50) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(25)
+                };
+                std::thread::sleep(step);
+            }
+        }
+    }
+}
+
 fn extract_pdf_text(path: &Path, max_bytes: usize) -> Option<String> {
-    let output = std::process::Command::new("pdftotext")
-        .arg("-q")
-        .arg("-l")
-        .arg("5")
-        .arg(path)
-        .arg("-")
-        .output()
-        .ok()?;
+    let mut cmd = std::process::Command::new("pdftotext");
+    cmd.arg("-q").arg("-l").arg("5").arg(path).arg("-");
+    let output =
+        run_command_with_timeout(cmd, std::time::Duration::from_secs(10), max_bytes).ok()?;
     if !output.status.success() {
         return None;
     }
-    let slice = if output.stdout.len() > max_bytes {
-        &output.stdout[..max_bytes]
-    } else {
-        &output.stdout
-    };
-    let s = String::from_utf8_lossy(slice).trim().to_string();
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if s.is_empty() {
         None
     } else {

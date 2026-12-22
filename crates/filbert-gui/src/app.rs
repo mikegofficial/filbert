@@ -704,7 +704,9 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
     {
         let p = folder.path.clone();
         open_btn.connect_clicked(move |_| {
-            let _ = std::process::Command::new("xdg-open").arg(&p).spawn();
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(&p);
+            let _ = filbert_core::metadata::spawn_and_reap(cmd);
         });
     }
 
@@ -2541,7 +2543,7 @@ fn build_ai_preferences_page(
 
     let ollama_detected_row = adw::ActionRow::builder()
         .title("Discover Installed Models")
-        .subtitle(&format!(
+        .subtitle(format!(
             "Suggested: {}",
             OLLAMA_SUGGESTED_MODELS.join(", ")
         ))
