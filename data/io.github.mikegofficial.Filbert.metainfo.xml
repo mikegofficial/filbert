@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mikegofficial.Filbert</id>
+  <name>Filbert</name>
+  <summary>Automatically organize folders, manage Trash, and sweep app leftovers</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/mikegofficial/filbert</url>
+  <url type="bugtracker">https://github.com/mikegofficial/filbert/issues</url>
+  <description>
+    <p>
+      Filbert is a fast native Linux (Wayland / GTK4 / Libadwaita) automated file
+      organizer inspired by Noodlesoft Hazel for macOS. Watch folders with a
+      lightweight background daemon, compose nested All/Any/None rules with pattern
+      tokens and custom captures, preview matches before running, revert actions
+      with one-click Undo, enforce XDG Trash age and size limits, and review
+      leftover data from uninstalled Flatpaks, RPMs, and AppImages.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.mikegofficial.Filbert.desktop</launchable>
+  <provides>
+    <binary>filbert</binary>
+    <binary>filbert-daemon</binary>
+  </provides>
+</component>

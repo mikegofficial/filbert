@@ -1,0 +1,755 @@
+use crate::config::{Action, ArchiveFormat, CollisionPolicy};
+use crate::metadata::{
+    read_xattr_string, read_xdg_tags, write_xattr_string, write_xdg_tags, FileMetadata,
+};
+use crate::pattern::{
+    expand_template, sanitize_filename, sanitize_relative_subpath, TemplateContext,
+};
+use crate::trash::{move_to_trash, TrashPaths};
+use crate::undo::{copy_dir_recursive, move_path_any_fs, UndoRecord};
+use chrono::Utc;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use walkdir::WalkDir;
+
+pub struct ActionExecContext<'a> {
+    pub rule_name: &'a str,
+    pub folder_name: &'a str,
+    pub captures: &'a HashMap<String, String>,
+    pub counter: u64,
+    pub trash: &'a TrashPaths,
+    pub notifications_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionExecOutcome {
+    pub final_path: PathBuf,
+    pub summaries: Vec<String>,
+    pub undo_records: Vec<UndoRecord>,
+    pub continue_matching: bool,
+    pub ignored: bool,
+    pub descend_subfolders: bool,
+    pub skipped: bool,
+    pub error: Option<String>,
+}
+
+/// Execute an ordered list of actions on `initial_path`, tracking every reversible mutation.
+pub fn execute_actions(
+    actions: &[Action],
+    initial_path: &Path,
+    ctx: &ActionExecContext<'_>,
+) -> ActionExecOutcome {
+    let mut current_path = initial_path.to_path_buf();
+    let mut summaries = Vec::new();
+    let mut undo_records = Vec::new();
+    let mut continue_matching = false;
+    let mut ignored = false;
+    let mut descend_subfolders = false;
+    let mut skipped = false;
+    let mut error = None;
+
+    for action in actions {
+        let meta = match FileMetadata::from_path(&current_path) {
+            Ok(m) => m,
+            Err(e) => {
+                // Allow Notify / Pause / ContinueMatching even if file was already trashed by an earlier action.
+                match action {
+                    Action::Notify { title, body } => {
+                        if ctx.notifications_enabled {
+                            send_notification(title, body);
+                        }
+                        summaries.push(format!("Notified: {title}"));
+                        continue;
+                    }
+                    Action::ContinueMatching => {
+                        continue_matching = true;
+                        continue;
+                    }
+                    Action::Pause { millis } => {
+                        thread::sleep(Duration::from_millis((*millis).min(30_000)));
+                        continue;
+                    }
+                    _ => {
+                        error = Some(format!(
+                            "Cannot inspect {}: {e}",
+                            current_path.display()
+                        ));
+                        break;
+                    }
+                }
+            }
+        };
+
+        let tpl_ctx = TemplateContext {
+            meta: &meta,
+            rule_name: ctx.rule_name,
+            folder_name: ctx.folder_name,
+            captures: ctx.captures,
+            counter: ctx.counter,
+            now: Utc::now(),
+        };
+
+        match action {
+            Action::Ignore => {
+                ignored = true;
+                summaries.push("Ignored file".into());
+                break;
+            }
+            Action::ContinueMatching => {
+                continue_matching = true;
+            }
+            Action::DescendSubfolders => {
+                if meta.is_dir {
+                    descend_subfolders = true;
+                    summaries.push("Descended into subfolder".into());
+                }
+            }
+            Action::Pause { millis } => {
+                thread::sleep(Duration::from_millis((*millis).min(30_000)));
+                summaries.push(format!("Paused {millis} ms"));
+            }
+            Action::Move {
+                destination,
+                collision,
+            } => {
+                let dest_dir = expand_path_template(destination, &tpl_ctx);
+                match move_or_copy_to_dir(&current_path, &dest_dir, *collision, false, ctx.trash) {
+                    Ok(MoveResult::Moved(target)) => {
+                        undo_records.push(UndoRecord::Moved {
+                            from: current_path.clone(),
+                            to: target.clone(),
+                        });
+                        summaries.push(format!("Moved → {}", target.display()));
+                        current_path = target;
+                    }
+                    Ok(MoveResult::TrashedDuplicate { tf, ti }) => {
+                        undo_records.push(UndoRecord::Trashed {
+                            original: current_path.clone(),
+                            trash_file: tf,
+                            trash_info: ti,
+                        });
+                        summaries.push("Moved duplicate to Trash".into());
+                    }
+                    Ok(MoveResult::Skipped) => {
+                        skipped = true;
+                        summaries.push("Skipped (already exists)".into());
+                    }
+                    Ok(MoveResult::Copied(_)) => unreachable!(),
+                    Err(e) => {
+                        error = Some(format!("Move failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::Copy {
+                destination,
+                collision,
+            } => {
+                let dest_dir = expand_path_template(destination, &tpl_ctx);
+                match move_or_copy_to_dir(&current_path, &dest_dir, *collision, true, ctx.trash) {
+                    Ok(MoveResult::Copied(target)) => {
+                        undo_records.push(UndoRecord::Created {
+                            path: target.clone(),
+                        });
+                        summaries.push(format!("Copied → {}", target.display()));
+                    }
+                    Ok(MoveResult::Skipped) => {
+                        skipped = true;
+                        summaries.push("Skipped copy (already exists)".into());
+                    }
+                    Ok(MoveResult::TrashedDuplicate { .. }) => {
+                        summaries.push("Skipped identical duplicate copy".into());
+                    }
+                    Ok(MoveResult::Moved(_)) => unreachable!(),
+                    Err(e) => {
+                        error = Some(format!("Copy failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::Rename { pattern, collision } => {
+                let rendered = sanitize_filename(&expand_template(pattern, &tpl_ctx));
+                let Some(parent) = current_path.parent() else {
+                    error = Some("Cannot rename root path.".into());
+                    break;
+                };
+                let target_candidate = parent.join(&rendered);
+                if target_candidate == current_path {
+                    summaries.push("Rename (unchanged)".into());
+                    continue;
+                }
+                match resolve_collision(&current_path, &target_candidate, *collision, ctx.trash) {
+                    Ok(CollisionOutcome::Proceed(final_target)) => {
+                        if let Err(e) = fs::rename(&current_path, &final_target) {
+                            error = Some(format!("Rename failed: {e}"));
+                            break;
+                        }
+                        undo_records.push(UndoRecord::Moved {
+                            from: current_path.clone(),
+                            to: final_target.clone(),
+                        });
+                        summaries.push(format!("Renamed → {}", final_target.file_name().unwrap_or_default().to_string_lossy()));
+                        current_path = final_target;
+                    }
+                    Ok(CollisionOutcome::TrashedDuplicate { tf, ti }) => {
+                        undo_records.push(UndoRecord::Trashed {
+                            original: current_path.clone(),
+                            trash_file: tf,
+                            trash_info: ti,
+                        });
+                        summaries.push("Moved duplicate to Trash".into());
+                    }
+                    Ok(CollisionOutcome::Skip) => {
+                        skipped = true;
+                        summaries.push("Skipped rename (target exists)".into());
+                    }
+                    Err(e) => {
+                        error = Some(format!("Rename failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::SortIntoSubfolder { pattern, collision } => {
+                let Some(parent) = current_path.parent() else {
+                    error = Some("Cannot sort root path.".into());
+                    break;
+                };
+                let rel = sanitize_relative_subpath(&expand_template(pattern, &tpl_ctx));
+                if rel.as_os_str().is_empty() {
+                    summaries.push("Sort into subfolder (empty pattern)".into());
+                    continue;
+                }
+                let dest_dir = parent.join(&rel);
+                match move_or_copy_to_dir(&current_path, &dest_dir, *collision, false, ctx.trash) {
+                    Ok(MoveResult::Moved(target)) => {
+                        undo_records.push(UndoRecord::Moved {
+                            from: current_path.clone(),
+                            to: target.clone(),
+                        });
+                        summaries.push(format!("Sorted → {}/", rel.display()));
+                        current_path = target;
+                    }
+                    Ok(MoveResult::TrashedDuplicate { tf, ti }) => {
+                        undo_records.push(UndoRecord::Trashed {
+                            original: current_path.clone(),
+                            trash_file: tf,
+                            trash_info: ti,
+                        });
+                        summaries.push("Moved duplicate to Trash".into());
+                    }
+                    Ok(MoveResult::Skipped) => {
+                        skipped = true;
+                        summaries.push("Skipped sort (already exists)".into());
+                    }
+                    Ok(MoveResult::Copied(_)) => unreachable!(),
+                    Err(e) => {
+                        error = Some(format!("Sort into subfolder failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::MoveToTrash => match move_to_trash(&current_path, ctx.trash) {
+                Ok((tf, ti)) => {
+                    undo_records.push(UndoRecord::Trashed {
+                        original: current_path.clone(),
+                        trash_file: tf,
+                        trash_info: ti,
+                    });
+                    summaries.push("Moved to Trash".into());
+                }
+                Err(e) => {
+                    error = Some(format!("Move to Trash failed: {e}"));
+                    break;
+                }
+            },
+            Action::AddTags { tags } => {
+                let prev = read_xdg_tags(&current_path);
+                let mut next = prev.clone();
+                for t in tags {
+                    let expanded = expand_template(t, &tpl_ctx).trim().to_string();
+                    if !expanded.is_empty()
+                        && !next.iter().any(|x| x.eq_ignore_ascii_case(&expanded))
+                    {
+                        next.push(expanded);
+                    }
+                }
+                if let Err(e) = write_xdg_tags(&current_path, &next) {
+                    error = Some(format!("Add tags failed: {e}"));
+                    break;
+                }
+                undo_records.push(UndoRecord::TagsChanged {
+                    path: current_path.clone(),
+                    previous_tags: prev,
+                });
+                summaries.push(format!("Tagged: {}", tags.join(", ")));
+            }
+            Action::RemoveTags { tags } => {
+                let prev = read_xdg_tags(&current_path);
+                let next: Vec<String> = prev
+                    .iter()
+                    .filter(|existing| !tags.iter().any(|t| t.eq_ignore_ascii_case(existing)))
+                    .cloned()
+                    .collect();
+                if let Err(e) = write_xdg_tags(&current_path, &next) {
+                    error = Some(format!("Remove tags failed: {e}"));
+                    break;
+                }
+                undo_records.push(UndoRecord::TagsChanged {
+                    path: current_path.clone(),
+                    previous_tags: prev,
+                });
+                summaries.push(format!("Removed tags: {}", tags.join(", ")));
+            }
+            Action::SetComment { comment } => {
+                let prev = read_xattr_string(&current_path, "user.xdg.comment").unwrap_or_default();
+                let rendered = expand_template(comment, &tpl_ctx);
+                if let Err(e) = write_xattr_string(&current_path, "user.xdg.comment", &rendered) {
+                    error = Some(format!("Set comment failed: {e}"));
+                    break;
+                }
+                undo_records.push(UndoRecord::CommentChanged {
+                    path: current_path.clone(),
+                    previous_comment: prev,
+                });
+                summaries.push("Updated comment".into());
+            }
+            Action::SetLocked { locked } => {
+                let prev_mode = match fs::metadata(&current_path) {
+                    Ok(m) => m.permissions().mode(),
+                    Err(e) => {
+                        error = Some(format!("Cannot read permissions: {e}"));
+                        break;
+                    }
+                };
+                let new_mode = if *locked {
+                    prev_mode & !0o222
+                } else {
+                    prev_mode | 0o200
+                };
+                if let Err(e) = fs::set_permissions(&current_path, fs::Permissions::from_mode(new_mode))
+                {
+                    error = Some(format!("Change lock state failed: {e}"));
+                    break;
+                }
+                undo_records.push(UndoRecord::PermissionsChanged {
+                    path: current_path.clone(),
+                    previous_mode: prev_mode,
+                });
+                summaries.push(if *locked {
+                    "Locked file".into()
+                } else {
+                    "Unlocked file".into()
+                });
+            }
+            Action::Archive {
+                format,
+                remove_original,
+            } => match create_archive(&current_path, *format) {
+                Ok(archive_path) => {
+                    undo_records.push(UndoRecord::Created {
+                        path: archive_path.clone(),
+                    });
+                    summaries.push(format!(
+                        "Archived → {}",
+                        archive_path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    if *remove_original {
+                        match move_to_trash(&current_path, ctx.trash) {
+                            Ok((tf, ti)) => undo_records.push(UndoRecord::Trashed {
+                                original: current_path.clone(),
+                                trash_file: tf,
+                                trash_info: ti,
+                            }),
+                            Err(e) => {
+                                error = Some(format!("Archived, but failed to trash original: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    current_path = archive_path;
+                }
+                Err(e) => {
+                    error = Some(format!("Archive failed: {e}"));
+                    break;
+                }
+            },
+            Action::Unarchive { remove_archive } => match extract_archive(&current_path) {
+                Ok(out_dir) => {
+                    undo_records.push(UndoRecord::Created {
+                        path: out_dir.clone(),
+                    });
+                    summaries.push(format!(
+                        "Extracted → {}",
+                        out_dir.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    if *remove_archive {
+                        match move_to_trash(&current_path, ctx.trash) {
+                            Ok((tf, ti)) => undo_records.push(UndoRecord::Trashed {
+                                original: current_path.clone(),
+                                trash_file: tf,
+                                trash_info: ti,
+                            }),
+                            Err(e) => {
+                                error = Some(format!("Extracted, but failed to trash archive: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    current_path = out_dir;
+                }
+                Err(e) => {
+                    error = Some(format!("Unarchive failed: {e}"));
+                    break;
+                }
+            },
+            Action::RunShellScript { command } => {
+                let status = Command::new("sh")
+                    .arg("-c")
+                    .arg(command)
+                    .env("FILBERT_FILE", &current_path)
+                    .env("FILBERT_NAME", &meta.full_name)
+                    .env("FILBERT_STEM", &meta.stem)
+                    .env("FILBERT_EXT", &meta.extension)
+                    .env(
+                        "FILBERT_DIR",
+                        current_path.parent().unwrap_or_else(|| Path::new(".")),
+                    )
+                    .env("FILBERT_RULE", ctx.rule_name)
+                    .output();
+                match status {
+                    Ok(out) if out.status.success() => {
+                        summaries.push("Ran shell script".into());
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        error = Some(format!(
+                            "Shell script exited {}: {}",
+                            out.status.code().unwrap_or(-1),
+                            stderr
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        error = Some(format!("Failed to launch shell script: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::OpenWithDefault => {
+                let res = Command::new("xdg-open").arg(&current_path).spawn();
+                match res {
+                    Ok(_) => summaries.push("Opened with default app".into()),
+                    Err(e) => {
+                        error = Some(format!("xdg-open failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::OpenWithApp { app } => {
+                let res = Command::new(app).arg(&current_path).spawn();
+                match res {
+                    Ok(_) => summaries.push(format!("Opened with {app}")),
+                    Err(e) => {
+                        error = Some(format!("Failed to open with {app}: {e}"));
+                        break;
+                    }
+                }
+            }
+            Action::Notify { title, body } => {
+                let rendered_title = expand_template(title, &tpl_ctx);
+                let rendered_body = expand_template(body, &tpl_ctx);
+                if ctx.notifications_enabled {
+                    send_notification(&rendered_title, &rendered_body);
+                }
+                summaries.push(format!("Notified: {rendered_title}"));
+            }
+        }
+    }
+
+    ActionExecOutcome {
+        final_path: current_path,
+        summaries,
+        undo_records,
+        continue_matching,
+        ignored,
+        descend_subfolders,
+        skipped,
+        error,
+    }
+}
+
+pub fn expand_path_template(path: &Path, ctx: &TemplateContext<'_>) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(expand_template(rest, ctx))
+    } else {
+        PathBuf::from(expand_template(&raw, ctx))
+    };
+    expanded
+}
+
+enum MoveResult {
+    Moved(PathBuf),
+    Copied(PathBuf),
+    TrashedDuplicate { tf: PathBuf, ti: PathBuf },
+    Skipped,
+}
+
+enum CollisionOutcome {
+    Proceed(PathBuf),
+    TrashedDuplicate { tf: PathBuf, ti: PathBuf },
+    Skip,
+}
+
+fn move_or_copy_to_dir(
+    src: &Path,
+    dest_dir: &Path,
+    policy: CollisionPolicy,
+    is_copy: bool,
+    trash: &TrashPaths,
+) -> io::Result<MoveResult> {
+    fs::create_dir_all(dest_dir)?;
+    let name = src
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing filename"))?;
+    let target_candidate = dest_dir.join(name);
+
+    // Avoid no-op move onto itself.
+    if target_candidate == src {
+        return Ok(MoveResult::Skipped);
+    }
+
+    match resolve_collision(src, &target_candidate, policy, trash)? {
+        CollisionOutcome::Skip => Ok(MoveResult::Skipped),
+        CollisionOutcome::TrashedDuplicate { tf, ti } => {
+            Ok(MoveResult::TrashedDuplicate { tf, ti })
+        }
+        CollisionOutcome::Proceed(final_target) => {
+            if is_copy {
+                if src.is_dir() {
+                    copy_dir_recursive(src, &final_target)?;
+                } else {
+                    fs::copy(src, &final_target)?;
+                }
+                Ok(MoveResult::Copied(final_target))
+            } else {
+                move_path_any_fs(src, &final_target)?;
+                Ok(MoveResult::Moved(final_target))
+            }
+        }
+    }
+}
+
+fn resolve_collision(
+    src: &Path,
+    candidate: &Path,
+    policy: CollisionPolicy,
+    trash: &TrashPaths,
+) -> io::Result<CollisionOutcome> {
+    if !candidate.exists() {
+        return Ok(CollisionOutcome::Proceed(candidate.to_path_buf()));
+    }
+    match policy {
+        CollisionPolicy::Skip => Ok(CollisionOutcome::Skip),
+        CollisionPolicy::Replace => {
+            if candidate.is_dir() {
+                fs::remove_dir_all(candidate)?;
+            } else {
+                fs::remove_file(candidate)?;
+            }
+            Ok(CollisionOutcome::Proceed(candidate.to_path_buf()))
+        }
+        CollisionPolicy::Rename => Ok(CollisionOutcome::Proceed(unique_path(candidate))),
+        CollisionPolicy::TrashIfDuplicate => {
+            if files_are_identical(src, candidate) {
+                let (tf, ti) = move_to_trash(src, trash)?;
+                Ok(CollisionOutcome::TrashedDuplicate { tf, ti })
+            } else {
+                Ok(CollisionOutcome::Proceed(unique_path(candidate)))
+            }
+        }
+    }
+}
+
+fn unique_path(candidate: &Path) -> PathBuf {
+    let parent = candidate.parent().unwrap_or_else(|| Path::new("."));
+    let full = candidate
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let (stem, ext) = crate::metadata::split_compound_name(&full, candidate.is_dir());
+
+    let mut i = 2u64;
+    loop {
+        let next_name = if ext.is_empty() {
+            format!("{stem} ({i})")
+        } else {
+            format!("{stem} ({i}).{ext}")
+        };
+        let next = parent.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+        i += 1;
+    }
+}
+
+pub fn files_are_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(ha), Ok(hb)) = (sha256_file(a), sha256_file(b)) else {
+        return false;
+    };
+    ha == hb
+}
+
+fn sha256_file(path: &Path) -> io::Result<[u8; 32]> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn create_archive(src: &Path, format: ArchiveFormat) -> io::Result<PathBuf> {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let name = src
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let out_path = unique_path(&parent.join(format!("{name}.{}", format.extension())));
+
+    match format {
+        ArchiveFormat::Zip => {
+            let file = fs::File::create(&out_path)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            if src.is_dir() {
+                for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    let rel = p.strip_prefix(parent).unwrap_or(p);
+                    let rel_str = rel.to_string_lossy().to_string();
+                    if p.is_dir() {
+                        zip.add_directory(format!("{rel_str}/"), options)
+                            .map_err(io::Error::other)?;
+                    } else {
+                        zip.start_file(rel_str, options)
+                            .map_err(io::Error::other)?;
+                        let mut f = fs::File::open(p)?;
+                        io::copy(&mut f, &mut zip)?;
+                    }
+                }
+            } else {
+                zip.start_file(name, options).map_err(io::Error::other)?;
+                let mut f = fs::File::open(src)?;
+                io::copy(&mut f, &mut zip)?;
+            }
+            zip.finish().map_err(io::Error::other)?;
+        }
+        ArchiveFormat::TarGz => {
+            let file = fs::File::create(&out_path)?;
+            let enc = GzEncoder::new(file, Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            if src.is_dir() {
+                builder.append_dir_all(&name, src)?;
+            } else {
+                builder.append_path_with_name(src, &name)?;
+            }
+            let enc = builder.into_inner()?;
+            enc.finish()?;
+        }
+    }
+
+    Ok(out_path)
+}
+
+fn extract_archive(src: &Path) -> io::Result<PathBuf> {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let full = src
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let (stem, ext) = crate::metadata::split_compound_name(&full, false);
+    let ext_lower = ext.to_lowercase();
+    let out_dir = unique_path(&parent.join(&stem));
+    fs::create_dir_all(&out_dir)?;
+
+    match ext_lower.as_str() {
+        "zip" => {
+            let file = fs::File::open(src)?;
+            let mut archive = zip::ZipArchive::new(file).map_err(io::Error::other)?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(io::Error::other)?;
+                let Some(enclosed) = entry.enclosed_name() else {
+                    continue;
+                };
+                let target = out_dir.join(enclosed);
+                if entry.is_dir() {
+                    fs::create_dir_all(&target)?;
+                } else {
+                    if let Some(p) = target.parent() {
+                        fs::create_dir_all(p)?;
+                    }
+                    let mut out = fs::File::create(&target)?;
+                    io::copy(&mut entry, &mut out)?;
+                }
+            }
+        }
+        "tar.gz" | "tgz" => {
+            let file = fs::File::open(src)?;
+            let dec = GzDecoder::new(file);
+            let mut archive = tar::Archive::new(dec);
+            archive.unpack(&out_dir)?;
+        }
+        "tar" => {
+            let file = fs::File::open(src)?;
+            let mut archive = tar::Archive::new(file);
+            archive.unpack(&out_dir)?;
+        }
+        _ => {
+            let _ = fs::remove_dir_all(&out_dir);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("Unsupported archive format: .{ext_lower}"),
+            ));
+        }
+    }
+
+    Ok(out_dir)
+}
+
+/// Send a non-blocking Freedesktop desktop notification via `notify-send`.
+pub fn send_notification(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .arg("--app-name=Filbert")
+        .arg("--icon=io.github.mikegofficial.Filbert")
+        .arg(title)
+        .arg(body)
+        .spawn();
+}

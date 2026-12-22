@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Filbert
+GenericName=Automated File Organizer
+Comment=Watch folders and automatically organize files, manage Trash, and sweep removed app leftovers
+Exec=filbert
+Icon=io.github.mikegofficial.Filbert
+Terminal=false
+Type=Application
+Categories=Utility;FileTools;FileManager;GTK;
+Keywords=hazel;filbert;organize;automation;rules;watcher;trash;cleanup;downloads;app sweep;
+StartupNotify=true
+StartupWMClass=io.github.mikegofficial.Filbert

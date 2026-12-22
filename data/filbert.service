@@ -1,0 +1,15 @@
+[Unit]
+Description=Filbert Automated File Organizer Watcher Daemon
+Documentation=https://github.com/mikegofficial/filbert
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/filbert-daemon
+Restart=on-failure
+RestartSec=3
+Slice=background.slice
+Nice=10
+
+[Install]
+WantedBy=default.target

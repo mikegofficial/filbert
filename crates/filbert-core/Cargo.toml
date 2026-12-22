@@ -1,0 +1,25 @@
+[package]
+name = "filbert-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core rule engine, pattern matcher, actions, undo log, XDG trash manager, and Linux App Sweep scanner for Filbert"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+xattr.workspace = true
+walkdir.workspace = true
+dirs.workspace = true
+zip.workspace = true
+flate2.workspace = true
+tar.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

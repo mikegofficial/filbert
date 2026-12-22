@@ -1,0 +1,21 @@
+[package]
+name = "filbert-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native Fedora/Linux (Wayland/GTK4/Libadwaita) desktop UI and CLI client for Filbert"
+
+[[bin]]
+name = "filbert"
+path = "src/main.rs"
+
+[dependencies]
+filbert-core.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+uuid.workspace = true
