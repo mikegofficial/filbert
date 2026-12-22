@@ -19,3 +19,6 @@ serde_json.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 uuid.workspace = true
+ureq.workspace = true
+keyring.workspace = true
+zeroize.workspace = true

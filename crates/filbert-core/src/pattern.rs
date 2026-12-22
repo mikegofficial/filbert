@@ -3,6 +3,10 @@ use chrono::{DateTime, Local, Utc};
 use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 
+/// Maximum memory budget (1 MiB) for compiled regexes and DFAs to prevent
+/// pathological quantifiers (e.g. `(a{100}){100}`) from spiking memory.
+pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
 /// Built-in pattern token descriptors shown as clickable chips in the Rule Editor.
 pub const MATCH_TOKENS: &[(&str, &str)] = &[
     ("{any}", "Anything (.*?)"),
@@ -108,6 +112,8 @@ pub fn compile_match_pattern_opts(
     let regex = RegexBuilder::new(&rx)
         .case_insensitive(!case_sensitive)
         .dot_matches_new_line(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -150,8 +156,12 @@ fn token_body_to_regex(spec: &str, allow_raw_regex: bool) -> Result<String, Stri
         "number" => Ok(r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)".into()),
         "date" => Ok(r"(?:\d{4}[-_.]\d{2}[-_.]\d{2}|\d{2}[-_.]\d{2}[-_.]\d{4})".into()),
         other if allow_raw_regex => {
-            // Validate user regex fragment.
-            Regex::new(other).map_err(|e| format!("Invalid capture regex '{other}': {e}"))?;
+            // Validate user regex fragment with memory limits.
+            RegexBuilder::new(other)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|e| format!("Invalid capture regex '{other}': {e}"))?;
             Ok(other.to_string())
         }
         other => Err(format!("Unknown token '{{{other}}}'. Try {{word}}, {{digits}}, {{number}}, {{date}}, {{any}}, or {{?name:word}}.")),
@@ -374,24 +384,102 @@ fn apply_modifier(val: &str, modifier: &str) -> String {
     val.to_string()
 }
 
-/// Sanitize a single filename component produced by template expansion so `/` or NUL cannot escape.
+/// Returns true if `c` is a Unicode bidirectional override/isolate control character
+/// or an ASCII/Unicode control character that should never appear in filenames or UI labels.
+pub fn is_unsafe_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        )
+}
+
+/// Sanitize a single filename component produced by template expansion so `/`, `\0`,
+/// `..`, leading dots (dotfiles), or control/bidi characters cannot escape or hide files.
 pub fn sanitize_filename(name: &str) -> String {
-    let cleaned = name
-        .replace(['/', '\0'], "_")
-        .trim()
-        .to_string();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !is_unsafe_control_or_bidi(*c))
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "untitled".into()
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
-/// Sanitize a relative subfolder path produced by `SortIntoSubfolder`, rejecting `..` traversal.
+/// Strictly validate that a static or expanded Rename pattern/output represents a single
+/// safe filename component (no `/`, `\`, `\0`, `.`, `..`, leading `.`, or control/bidi chars).
+pub fn validate_rename_component(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Rename pattern cannot be empty.".into());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("Rename cannot contain path separators or NUL bytes.".into());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') {
+        return Err("Rename cannot produce '.', '..', or a hidden dotfile.".into());
+    }
+    if trimmed.chars().any(is_unsafe_control_or_bidi) {
+        return Err("Rename cannot contain control or bidirectional override characters.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Sanitize a single expanded token value before inserting it into a destination path
+/// template so captured tokens can never inject `/`, `\`, `..`, or dotdir segments (`.ssh`).
+pub fn sanitize_path_token_value(val: &str) -> String {
+    let cleaned: String = val
+        .chars()
+        .filter(|c| !is_unsafe_control_or_bidi(*c))
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "item".into()
+    } else {
+        trimmed.replace("..", "_")
+    }
+}
+
+/// Expand a template intended for a destination directory path: literal `/` separators in
+/// the template itself are preserved, while every `{token}` expansion is sanitized as a
+/// single non-hidden path component (blocking captured tokens from injecting `/`, `..`, or `.ssh`).
+pub fn expand_template_safe_path(template: &str, ctx: &TemplateContext<'_>) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|c| *c == '}') {
+                let end = i + 1 + rel_end;
+                let expr: String = chars[i + 1..end].iter().collect();
+                let resolved = resolve_action_token(&expr, ctx);
+                out.push_str(&sanitize_path_token_value(&resolved));
+                i = end + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Sanitize a relative subfolder path produced by `SortIntoSubfolder`, rejecting `..` traversal
+/// and hidden dotdir segments.
 pub fn sanitize_relative_subpath(raw: &str) -> std::path::PathBuf {
     let mut pb = std::path::PathBuf::new();
-    for seg in raw.split('/') {
-        let trimmed = seg.trim().replace('\0', "");
+    for seg in raw.split(['/', '\\']) {
+        let cleaned: String = seg
+            .chars()
+            .filter(|c| !is_unsafe_control_or_bidi(*c))
+            .collect();
+        let trimmed = cleaned.trim().trim_start_matches('.');
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
             continue;
         }

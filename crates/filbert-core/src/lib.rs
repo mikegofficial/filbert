@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod ai_privacy;
 pub mod appsweep;
 pub mod config;
 pub mod engine;
@@ -10,9 +11,9 @@ pub mod trash;
 pub mod undo;
 
 pub use config::{
-    Action, AppSweepConfig, ArchiveFormat, CollisionPolicy, Condition, ConditionGroup,
-    ConditionTarget, Config, FolderWatch, GeneralSettings, MatchMode, Operator, Rule,
-    RuleTemplate, SizeUnit, TimeUnit, TrashConfig,
+    Action, AiProviderKind, AiSettings, AppSweepConfig, ArchiveFormat, CollisionPolicy, Condition,
+    ConditionGroup, ConditionTarget, Config, FolderWatch, GeneralSettings, MatchMode, Operator,
+    Rule, RuleOrigin, RuleTemplate, SizeUnit, TimeUnit, TrashConfig,
 };
 pub use engine::{
     ConditionTrace, EvaluationResult, FileEvaluation, FolderPreview, FolderRunReport, RuleTrace,

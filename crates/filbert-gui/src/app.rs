@@ -1,8 +1,19 @@
+use crate::ai_client::{
+    list_anthropic_models, list_local_models, test_cloud_key, ANTHROPIC_PRESET_MODELS,
+    GEMINI_PRESET_MODELS, OLLAMA_SUGGESTED_MODELS,
+};
+use crate::ai_dialog::{open_ai_assist_dialog, AiDialogCallbacks};
 use crate::rule_editor::open_rule_editor;
+use crate::secrets::{
+    clear_api_key, is_anthropic_covered_model, load_api_key, save_api_key, validate_cloud_model_id,
+    validate_loopback_url,
+};
 use crate::state::AppController;
 use chrono::Local;
 use filbert_core::appsweep::AppSweepScanResult;
-use filbert_core::config::{builtin_templates, abbreviate_path, FolderWatch, Rule};
+use filbert_core::config::{
+    abbreviate_path, builtin_templates, AiProviderKind, FolderWatch, Rule, RuleOrigin,
+};
 use filbert_core::metadata::format_bytes;
 use filbert_core::store::ActivityStatus;
 use gtk4::glib;
@@ -13,6 +24,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -798,6 +811,32 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
     }
 
     tools.append(&search);
+
+    // Optional AI Assist button (hidden if user toggled Preferences → Hide AI Assistant button)
+    let ai_hidden = ctx.ctrl.config.borrow().ai.hidden;
+    if !ai_hidden {
+        let ai_btn = gtk4::Button::new();
+        let ai_btn_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let ai_icon = gtk4::Image::from_icon_name("starred-symbolic");
+        ai_icon.set_pixel_size(14);
+        ai_btn_box.append(&ai_icon);
+        ai_btn_box.append(&gtk4::Label::new(Some("AI Assist…")));
+        ai_btn.set_child(Some(&ai_btn_box));
+        ai_btn.set_tooltip_text(Some(
+            "Generate rules in plain English or get privacy-redacted folder suggestions",
+        ));
+        {
+            let c = Rc::clone(ctx);
+            let fid = folder.id.clone();
+            let fpath = folder.path.clone();
+            let fname = folder.name.clone();
+            ai_btn.connect_clicked(move |_| {
+                open_ai_assist_for_folder(&c, &fid, fpath.clone(), fname.clone(), false);
+            });
+        }
+        tools.append(&ai_btn);
+    }
+
     tools.append(&tpl_btn);
     tools.append(&add_rule_btn);
     ctx.content_host.append(&tools);
@@ -839,9 +878,19 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
                 .join("  •  ")
         };
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&rule.name))
-            .subtitle(glib::markup_escape_text(&action_desc))
+            .title(&rule.name)
+            .subtitle(&action_desc)
+            .use_markup(false)
             .build();
+
+        if rule.origin == RuleOrigin::Ai {
+            let ai_badge = gtk4::Label::new(Some("AI"));
+            ai_badge.add_css_class("count-badge");
+            ai_badge.add_css_class("badge-accent");
+            ai_badge.set_valign(gtk4::Align::Center);
+            ai_badge.set_tooltip_text(Some("Generated with AI Rule Assistant"));
+            row.add_suffix(&ai_badge);
+        }
 
         let hits = match_counts.get(&rule.id).copied().unwrap_or(0);
         if hits > 0 {
@@ -1001,7 +1050,100 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
             let c = Rc::clone(ctx);
             let fid = folder.id.clone();
             let rid = rule.id.clone();
-            r_sw.connect_state_set(move |_, active| {
+            r_sw.connect_state_set(move |sw, active| {
+                // R11: First-time enable confirmation for AI-origin rules (especially MoveToTrash).
+                if active {
+                    let needs_confirm = c
+                        .ctrl
+                        .config
+                        .borrow()
+                        .folders
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .and_then(|f| f.rules.iter().find(|r| r.id == rid))
+                        .filter(|r| r.origin == RuleOrigin::Ai && !r.ai_confirmed)
+                        .map(|r| {
+                            let acts = r
+                                .actions
+                                .iter()
+                                .map(|a| a.summary())
+                                .collect::<Vec<_>>()
+                                .join(" • ");
+                            (r.name.clone(), acts, r.has_trash_action())
+                        });
+
+                    if let Some((rname, acts, has_trash)) = needs_confirm {
+                        let heading = if has_trash {
+                            "Enable AI Rule (Moves Files to Trash)?"
+                        } else {
+                            "Enable AI-Generated Rule?"
+                        };
+                        let body = if has_trash {
+                            format!(
+                                "This AI-generated rule (\"{}\") will automatically move matching files to Trash.\n\nActions: {}\n\nEnable this rule now?",
+                                rname, acts
+                            )
+                        } else {
+                            format!(
+                                "Review actions for AI-generated rule \"{}\":\n\n{}\n\nEnable this rule now?",
+                                rname, acts
+                            )
+                        };
+                        let dlg = adw::MessageDialog::new(
+                            Some(&c.win),
+                            Some(heading),
+                            Some(&body),
+                        );
+                        dlg.add_response("cancel", "Keep Disabled");
+                        dlg.add_response("enable", "Enable Rule");
+                        if has_trash {
+                            dlg.set_response_appearance(
+                                "enable",
+                                adw::ResponseAppearance::Destructive,
+                            );
+                        } else {
+                            dlg.set_response_appearance(
+                                "enable",
+                                adw::ResponseAppearance::Suggested,
+                            );
+                        }
+                        dlg.set_default_response(Some("cancel"));
+
+                        let c2 = Rc::clone(&c);
+                        let fid2 = fid.clone();
+                        let rid2 = rid.clone();
+                        let sw2 = sw.clone();
+                        dlg.connect_response(None, move |_, resp| {
+                            if resp == "enable" {
+                                if let Some(f) = c2
+                                    .ctrl
+                                    .config
+                                    .borrow_mut()
+                                    .folders
+                                    .iter_mut()
+                                    .find(|f| f.id == fid2)
+                                {
+                                    if let Some(r) = f.rules.iter_mut().find(|r| r.id == rid2) {
+                                        r.enabled = true;
+                                        r.ai_confirmed = true;
+                                    }
+                                }
+                                c2.ctrl.save_config();
+                                sw2.set_state(true);
+                                sw2.set_active(true);
+                                render_sidebar_folders(&c2);
+                                refresh_daemon_pill(&c2);
+                                c2.toast("AI rule enabled.");
+                            } else {
+                                sw2.set_active(false);
+                                sw2.set_state(false);
+                            }
+                        });
+                        dlg.present();
+                        return glib::Propagation::Stop;
+                    }
+                }
+
                 if let Some(f) = c
                     .ctrl
                     .config
@@ -1686,14 +1828,76 @@ fn open_folder_preview_dialog(ctx: &Rc<UiContext>, folder_id: &str) {
     dlg.present();
 }
 
+fn open_ai_assist_for_folder(
+    ctx: &Rc<UiContext>,
+    folder_id: &str,
+    folder_path: PathBuf,
+    folder_name: String,
+    force_explainer: bool,
+) {
+    let c_add = Rc::clone(ctx);
+    let fid = folder_id.to_string();
+    let on_add_rule: Rc<dyn Fn(Rule)> = Rc::new(move |mut rule: Rule| {
+        // Enforce disabled by default when added from AI Assistant.
+        rule.enabled = false;
+        rule.origin = RuleOrigin::Ai;
+        if let Some(f) = c_add
+            .ctrl
+            .config
+            .borrow_mut()
+            .folders
+            .iter_mut()
+            .find(|f| f.id == fid)
+        {
+            f.rules.push(rule);
+        }
+        c_add.ctrl.save_config();
+        render_all(&c_add);
+        c_add.toast("Added AI rule (disabled — review before enabling).");
+    });
+
+    let c_prefs = Rc::clone(ctx);
+    let on_open_preferences: Rc<dyn Fn()> = Rc::new(move || {
+        open_preferences_dialog_on_page(&c_prefs, Some("ai"));
+    });
+
+    let c_chg = Rc::clone(ctx);
+    let on_settings_changed: Rc<dyn Fn()> = Rc::new(move || {
+        render_all(&c_chg);
+    });
+
+    open_ai_assist_dialog(
+        &ctx.win,
+        Rc::clone(&ctx.ctrl),
+        folder_path,
+        folder_name,
+        force_explainer,
+        AiDialogCallbacks {
+            on_add_rule,
+            on_open_preferences,
+            on_settings_changed,
+        },
+    );
+}
+
 fn open_preferences_dialog(ctx: &Rc<UiContext>) {
+    open_preferences_dialog_on_page(ctx, None);
+}
+
+fn open_preferences_dialog_on_page(ctx: &Rc<UiContext>, initial_page: Option<&str>) {
     let win = adw::PreferencesWindow::builder()
         .transient_for(&ctx.win)
         .modal(true)
         .title("Preferences")
+        .default_width(680)
+        .default_height(640)
         .build();
 
-    let page = adw::PreferencesPage::new();
+    let page = adw::PreferencesPage::builder()
+        .name("general")
+        .title("General")
+        .icon_name("preferences-system-symbolic")
+        .build();
     let daemon_grp = adw::PreferencesGroup::builder()
         .title("Background Watcher")
         .build();
@@ -1805,9 +2009,739 @@ fn open_preferences_dialog(ctx: &Rc<UiContext>) {
     daemon_grp.add(&deb_spin);
     daemon_grp.add(&ignore_row);
     page.add(&daemon_grp);
-
     win.add(&page);
+
+    // =========================================================================
+    // AI Assistant Preferences Page
+    // =========================================================================
+    let ai_page = build_ai_preferences_page(ctx, &win);
+    win.add(&ai_page);
+
+    if let Some(name) = initial_page {
+        win.set_visible_page_name(name);
+    }
     win.present();
+}
+
+fn build_ai_preferences_page(
+    ctx: &Rc<UiContext>,
+    prefs_win: &adw::PreferencesWindow,
+) -> adw::PreferencesPage {
+    let ai_page = adw::PreferencesPage::builder()
+        .name("ai")
+        .title("AI Assistant")
+        .icon_name("starred-symbolic")
+        .build();
+
+    let ai_cfg = ctx.ctrl.config.borrow().ai.clone();
+
+    // 1. Visibility & Safety group
+    let vis_grp = adw::PreferencesGroup::builder()
+        .title("AI Rule Assistant (Optional)")
+        .description("Only runs in the desktop UI when you click AI Assist. filbert-daemon stays 100% offline.")
+        .build();
+
+    let hide_sw = adw::SwitchRow::builder()
+        .title("Hide \"AI Assist…\" button")
+        .subtitle("Removes AI controls from the folder toolbar completely")
+        .active(ai_cfg.hidden)
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        hide_sw.connect_active_notify(move |r| {
+            c.ctrl.config.borrow_mut().ai.hidden = r.is_active();
+            c.ctrl.save_config();
+            render_all(&c);
+        });
+    }
+
+    let explainer_row = adw::ActionRow::builder()
+        .title("Safety & Privacy Explainer")
+        .subtitle("Review how Filbert redacts metadata, previews payloads, and guards rules")
+        .use_markup(false)
+        .build();
+    let show_exp_btn = gtk4::Button::with_label("Show Explainer…");
+    show_exp_btn.set_valign(gtk4::Align::Center);
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        show_exp_btn.connect_clicked(move |_| {
+            let folder_opt = c.ctrl.config.borrow().folders.first().cloned();
+            if let Some(f) = folder_opt {
+                pw.close();
+                open_ai_assist_for_folder(&c, &f.id, f.path, f.name, true);
+            } else {
+                c.toast("Add a watched folder first.");
+            }
+        });
+    }
+    explainer_row.add_suffix(&show_exp_btn);
+
+    vis_grp.add(&hide_sw);
+    vis_grp.add(&explainer_row);
+    ai_page.add(&vis_grp);
+
+    // 2. Provider selector group
+    let prov_grp = adw::PreferencesGroup::builder()
+        .title("AI Provider")
+        .build();
+    let provider_list = [
+        AiProviderKind::Ollama,
+        AiProviderKind::OpenAiLocal,
+        AiProviderKind::Gemini,
+        AiProviderKind::Anthropic,
+    ];
+    let provider_labels = gtk4::StringList::new(&[
+        "Ollama (Local)",
+        "OpenAI-Compatible Server (Local)",
+        "Gemini API (Cloud)",
+        "Anthropic Claude API (Cloud)",
+    ]);
+    let init_prov_idx = provider_list
+        .iter()
+        .position(|p| *p == ai_cfg.provider)
+        .unwrap_or(0) as u32;
+    let provider_row = adw::ComboRow::builder()
+        .title("Active Provider")
+        .model(&provider_labels)
+        .selected(init_prov_idx)
+        .build();
+    prov_grp.add(&provider_row);
+    ai_page.add(&prov_grp);
+
+    // 3A. Gemini Cloud Group
+    let gemini_grp = adw::PreferencesGroup::builder()
+        .title("Google Gemini API (Cloud)")
+        .description("Mandatory exact JSON payload preview before every request. Host pinned to generativelanguage.googleapis.com.")
+        .build();
+
+    let gemini_key_row = adw::PasswordEntryRow::builder()
+        .title("Gemini API Key")
+        .show_apply_button(true)
+        .build();
+    let gemini_status_row = adw::ActionRow::builder()
+        .title("Key Storage")
+        .use_markup(false)
+        .build();
+    let update_gemini_status = {
+        let c = Rc::clone(ctx);
+        let row = gemini_status_row.clone();
+        Rc::new(move || {
+            let session = c.ctrl.session_keys.borrow();
+            let (_, backend) = load_api_key(AiProviderKind::Gemini, &session);
+            row.set_subtitle(&backend.description(AiProviderKind::Gemini));
+        })
+    };
+    update_gemini_status();
+
+    {
+        let c = Rc::clone(ctx);
+        let upd = Rc::clone(&update_gemini_status);
+        let pw = prefs_win.clone();
+        gemini_key_row.connect_apply(move |entry| {
+            let txt = entry.text().to_string();
+            let mut session = c.ctrl.session_keys.borrow_mut();
+            match save_api_key(AiProviderKind::Gemini, &txt, &mut session) {
+                Ok(backend) => {
+                    drop(session);
+                    entry.set_text("");
+                    upd();
+                    pw.add_toast(adw::Toast::new(&format!(
+                        "Gemini key saved ({}).",
+                        backend.description(AiProviderKind::Gemini)
+                    )));
+                }
+                Err(e) => pw.add_toast(adw::Toast::new(&e)),
+            }
+        });
+    }
+
+    let gemini_test_btn = gtk4::Button::with_label("Test Key");
+    gemini_test_btn.set_valign(gtk4::Align::Center);
+    let gemini_clear_btn = gtk4::Button::with_label("Clear Key");
+    gemini_clear_btn.set_valign(gtk4::Align::Center);
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        gemini_test_btn.connect_clicked(move |btn| {
+            let session = c.ctrl.session_keys.borrow();
+            let (key_opt, _) = load_api_key(AiProviderKind::Gemini, &session);
+            drop(session);
+            let Some(key) = key_opt else {
+                pw.add_toast(adw::Toast::new("Enter and apply a Gemini API key first."));
+                return;
+            };
+            btn.set_sensitive(false);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(test_cloud_key(AiProviderKind::Gemini, &key));
+            });
+            let btn2 = btn.clone();
+            let pw2 = pw.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    btn2.set_sensitive(true);
+                    pw2.add_toast(adw::Toast::new(&msg));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn2.set_sensitive(true);
+                    pw2.add_toast(adw::Toast::new(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    btn2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
+    }
+    {
+        let c = Rc::clone(ctx);
+        let upd = Rc::clone(&update_gemini_status);
+        let pw = prefs_win.clone();
+        gemini_clear_btn.connect_clicked(move |_| {
+            let mut session = c.ctrl.session_keys.borrow_mut();
+            clear_api_key(AiProviderKind::Gemini, &mut session);
+            drop(session);
+            upd();
+            pw.add_toast(adw::Toast::new("Cleared Gemini API key."));
+        });
+    }
+    gemini_status_row.add_suffix(&gemini_test_btn);
+    gemini_status_row.add_suffix(&gemini_clear_btn);
+
+    let mut gemini_model_items: Vec<&str> = GEMINI_PRESET_MODELS.to_vec();
+    gemini_model_items.push("Custom…");
+    let gemini_model_sl = gtk4::StringList::new(&gemini_model_items);
+    let init_gem_idx = GEMINI_PRESET_MODELS
+        .iter()
+        .position(|m| *m == ai_cfg.gemini_model)
+        .unwrap_or(GEMINI_PRESET_MODELS.len()) as u32;
+    let gemini_model_combo = adw::ComboRow::builder()
+        .title("Gemini Model")
+        .model(&gemini_model_sl)
+        .selected(init_gem_idx)
+        .build();
+    let gemini_custom_row = adw::EntryRow::builder()
+        .title("Custom Gemini Model ID")
+        .text(&ai_cfg.gemini_model)
+        .visible(init_gem_idx as usize == GEMINI_PRESET_MODELS.len())
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        let custom_r = gemini_custom_row.clone();
+        gemini_model_combo.connect_selected_notify(move |r| {
+            let idx = r.selected() as usize;
+            if let Some(&preset) = GEMINI_PRESET_MODELS.get(idx) {
+                custom_r.set_visible(false);
+                c.ctrl.config.borrow_mut().ai.gemini_model = preset.to_string();
+                c.ctrl.save_config();
+            } else {
+                custom_r.set_visible(true);
+            }
+        });
+    }
+    {
+        let c = Rc::clone(ctx);
+        gemini_custom_row.connect_changed(move |e| {
+            let txt = e.text().to_string();
+            if validate_cloud_model_id(&txt).is_ok() {
+                e.remove_css_class("error");
+                c.ctrl.config.borrow_mut().ai.gemini_model = txt.trim().to_string();
+                c.ctrl.save_config();
+            } else {
+                e.add_css_class("error");
+            }
+        });
+    }
+
+    let gemini_privacy_row = adw::ActionRow::builder()
+        .title("Gemini Tier & Keyring Notice")
+        .subtitle(
+            "Free Tier prompts may be used to improve Google products (outside EEA/UK/CH). Paid Tier does not train on prompts (abuse logs apply). Use a key restricted to the Generative Language API; note any app in the same unlocked desktop session can read Secret Service items.",
+        )
+        .use_markup(false)
+        .build();
+
+    gemini_grp.add(&gemini_key_row);
+    gemini_grp.add(&gemini_status_row);
+    gemini_grp.add(&gemini_model_combo);
+    gemini_grp.add(&gemini_custom_row);
+    gemini_grp.add(&gemini_privacy_row);
+    ai_page.add(&gemini_grp);
+
+    // 3B. Anthropic Claude Cloud Group
+    let claude_grp = adw::PreferencesGroup::builder()
+        .title("Anthropic Claude API (Cloud)")
+        .description("Mandatory exact JSON payload preview before every request. Host pinned to api.anthropic.com.")
+        .build();
+
+    let claude_key_row = adw::PasswordEntryRow::builder()
+        .title("Anthropic API Key")
+        .show_apply_button(true)
+        .build();
+    let claude_status_row = adw::ActionRow::builder()
+        .title("Key Storage")
+        .use_markup(false)
+        .build();
+    let update_claude_status = {
+        let c = Rc::clone(ctx);
+        let row = claude_status_row.clone();
+        Rc::new(move || {
+            let session = c.ctrl.session_keys.borrow();
+            let (_, backend) = load_api_key(AiProviderKind::Anthropic, &session);
+            row.set_subtitle(&backend.description(AiProviderKind::Anthropic));
+        })
+    };
+    update_claude_status();
+
+    {
+        let c = Rc::clone(ctx);
+        let upd = Rc::clone(&update_claude_status);
+        let pw = prefs_win.clone();
+        claude_key_row.connect_apply(move |entry| {
+            let txt = entry.text().to_string();
+            let mut session = c.ctrl.session_keys.borrow_mut();
+            match save_api_key(AiProviderKind::Anthropic, &txt, &mut session) {
+                Ok(backend) => {
+                    drop(session);
+                    entry.set_text("");
+                    upd();
+                    pw.add_toast(adw::Toast::new(&format!(
+                        "Anthropic key saved ({}).",
+                        backend.description(AiProviderKind::Anthropic)
+                    )));
+                }
+                Err(e) => pw.add_toast(adw::Toast::new(&e)),
+            }
+        });
+    }
+
+    let claude_test_btn = gtk4::Button::with_label("Test Key");
+    claude_test_btn.set_valign(gtk4::Align::Center);
+    let claude_clear_btn = gtk4::Button::with_label("Clear Key");
+    claude_clear_btn.set_valign(gtk4::Align::Center);
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        claude_test_btn.connect_clicked(move |btn| {
+            let session = c.ctrl.session_keys.borrow();
+            let (key_opt, _) = load_api_key(AiProviderKind::Anthropic, &session);
+            drop(session);
+            let Some(key) = key_opt else {
+                pw.add_toast(adw::Toast::new("Enter and apply an Anthropic API key first."));
+                return;
+            };
+            btn.set_sensitive(false);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(test_cloud_key(AiProviderKind::Anthropic, &key));
+            });
+            let btn2 = btn.clone();
+            let pw2 = pw.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    btn2.set_sensitive(true);
+                    pw2.add_toast(adw::Toast::new(&msg));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn2.set_sensitive(true);
+                    pw2.add_toast(adw::Toast::new(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    btn2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
+    }
+    {
+        let c = Rc::clone(ctx);
+        let upd = Rc::clone(&update_claude_status);
+        let pw = prefs_win.clone();
+        claude_clear_btn.connect_clicked(move |_| {
+            let mut session = c.ctrl.session_keys.borrow_mut();
+            clear_api_key(AiProviderKind::Anthropic, &mut session);
+            drop(session);
+            upd();
+            pw.add_toast(adw::Toast::new("Cleared Anthropic API key."));
+        });
+    }
+    claude_status_row.add_suffix(&claude_test_btn);
+    claude_status_row.add_suffix(&claude_clear_btn);
+
+    let mut claude_model_items: Vec<&str> = ANTHROPIC_PRESET_MODELS.to_vec();
+    claude_model_items.push("Custom…");
+    let claude_model_sl = gtk4::StringList::new(&claude_model_items);
+    let init_cl_idx = ANTHROPIC_PRESET_MODELS
+        .iter()
+        .position(|m| *m == ai_cfg.anthropic_model)
+        .unwrap_or(ANTHROPIC_PRESET_MODELS.len()) as u32;
+    let claude_model_combo = adw::ComboRow::builder()
+        .title("Claude Model")
+        .subtitle("Haiku 5.5 is fastest & lowest cost (~$0.10 / $0.50 per MTok)")
+        .use_markup(false)
+        .model(&claude_model_sl)
+        .selected(init_cl_idx)
+        .build();
+    let claude_refresh_btn = gtk4::Button::with_label("Refresh Models");
+    claude_refresh_btn.set_valign(gtk4::Align::Center);
+    let claude_custom_row = adw::EntryRow::builder()
+        .title("Custom Claude Model ID")
+        .text(&ai_cfg.anthropic_model)
+        .visible(init_cl_idx as usize == ANTHROPIC_PRESET_MODELS.len())
+        .build();
+    let claude_covered_warn = adw::ActionRow::builder()
+        .title("Covered Model Retention Warning")
+        .subtitle("Fable / Mythos models carry mandatory 30-day retention under Anthropic's Covered Model policy.")
+        .visible(is_anthropic_covered_model(&ai_cfg.anthropic_model))
+        .use_markup(false)
+        .build();
+
+    {
+        let c = Rc::clone(ctx);
+        let custom_r = claude_custom_row.clone();
+        let warn_r = claude_covered_warn.clone();
+        claude_model_combo.connect_selected_notify(move |r| {
+            let idx = r.selected() as usize;
+            if let Some(&preset) = ANTHROPIC_PRESET_MODELS.get(idx) {
+                custom_r.set_visible(false);
+                warn_r.set_visible(false);
+                c.ctrl.config.borrow_mut().ai.anthropic_model = preset.to_string();
+                c.ctrl.save_config();
+            } else {
+                custom_r.set_visible(true);
+                warn_r.set_visible(is_anthropic_covered_model(&custom_r.text()));
+            }
+        });
+    }
+    {
+        let c = Rc::clone(ctx);
+        let warn_r = claude_covered_warn.clone();
+        claude_custom_row.connect_changed(move |e| {
+            let txt = e.text().to_string();
+            warn_r.set_visible(is_anthropic_covered_model(&txt));
+            if validate_cloud_model_id(&txt).is_ok() {
+                e.remove_css_class("error");
+                c.ctrl.config.borrow_mut().ai.anthropic_model = txt.trim().to_string();
+                c.ctrl.save_config();
+            } else {
+                e.add_css_class("error");
+            }
+        });
+    }
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        let custom_r = claude_custom_row.clone();
+        claude_refresh_btn.connect_clicked(move |btn| {
+            let session = c.ctrl.session_keys.borrow();
+            let (key_opt, _) = load_api_key(AiProviderKind::Anthropic, &session);
+            drop(session);
+            let Some(key) = key_opt else {
+                pw.add_toast(adw::Toast::new("Configure an Anthropic API key first."));
+                return;
+            };
+            btn.set_sensitive(false);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(list_anthropic_models(&key));
+            });
+            let btn2 = btn.clone();
+            let pw2 = pw.clone();
+            let cr2 = custom_r.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    btn2.set_sensitive(true);
+                    if let Some(first) = models.first() {
+                        if cr2.is_visible() && cr2.text().trim().is_empty() {
+                            cr2.set_text(first);
+                        }
+                    }
+                    pw2.add_toast(adw::Toast::new(&format!(
+                        "Found {} standard Claude model(s): {}",
+                        models.len(),
+                        models.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn2.set_sensitive(true);
+                    pw2.add_toast(adw::Toast::new(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    btn2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
+    }
+    claude_model_combo.add_suffix(&claude_refresh_btn);
+
+    let claude_privacy_row = adw::ActionRow::builder()
+        .title("Anthropic Commercial API Notice")
+        .subtitle(
+            "Anthropic does not train on API inputs/outputs by default. Standard backend retention is up to 30 days (longer if flagged for policy enforcement). Set a workspace spend limit in Console; note any app in the same unlocked desktop session can read Secret Service items.",
+        )
+        .use_markup(false)
+        .build();
+
+    claude_grp.add(&claude_key_row);
+    claude_grp.add(&claude_status_row);
+    claude_grp.add(&claude_model_combo);
+    claude_grp.add(&claude_custom_row);
+    claude_grp.add(&claude_covered_warn);
+    claude_grp.add(&claude_privacy_row);
+    ai_page.add(&claude_grp);
+
+    // 3C. Ollama Local Group
+    let ollama_grp = adw::PreferencesGroup::builder()
+        .title("Ollama (100% Local)")
+        .description("Restricted to loopback (127.0.0.1 / [::1] / localhost) and ignores HTTP_PROXY. Suggested models: gemma4:12b, gemma4:26b-a4b, qwen3.5:2b, qwen3:8b.")
+        .build();
+
+    let ollama_url_row = adw::EntryRow::builder()
+        .title("Ollama Server URL (Loopback Only)")
+        .text(&ai_cfg.ollama_url)
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        ollama_url_row.connect_changed(move |e| {
+            let txt = e.text().to_string();
+            match validate_loopback_url(&txt) {
+                Ok(norm) => {
+                    e.remove_css_class("error");
+                    c.ctrl.config.borrow_mut().ai.ollama_url = norm;
+                    c.ctrl.save_config();
+                }
+                Err(_) => e.add_css_class("error"),
+            }
+        });
+    }
+
+    let ollama_model_row = adw::EntryRow::builder()
+        .title("Ollama Model")
+        .text(&ai_cfg.ollama_model)
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        ollama_model_row.connect_changed(move |e| {
+            c.ctrl.config.borrow_mut().ai.ollama_model = e.text().trim().to_string();
+            c.ctrl.save_config();
+        });
+    }
+
+    let ollama_detected_row = adw::ActionRow::builder()
+        .title("Discover Installed Models")
+        .subtitle(&format!(
+            "Suggested: {}",
+            OLLAMA_SUGGESTED_MODELS.join(", ")
+        ))
+        .use_markup(false)
+        .build();
+    let ollama_refresh_btn = gtk4::Button::with_label("Refresh Models");
+    ollama_refresh_btn.set_valign(gtk4::Align::Center);
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        let det_row = ollama_detected_row.clone();
+        let mod_row = ollama_model_row.clone();
+        ollama_refresh_btn.connect_clicked(move |btn| {
+            let url = c.ctrl.config.borrow().ai.ollama_url.clone();
+            btn.set_sensitive(false);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(list_local_models(AiProviderKind::Ollama, &url));
+            });
+            let btn2 = btn.clone();
+            let pw2 = pw.clone();
+            let det2 = det_row.clone();
+            let mod2 = mod_row.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    btn2.set_sensitive(true);
+                    if models.is_empty() {
+                        det2.set_subtitle("No models installed yet — run `ollama pull gemma4:12b`");
+                    } else {
+                        det2.set_subtitle(&format!("Installed: {}", models.join(", ")));
+                        if mod2.text().trim().is_empty() {
+                            mod2.set_text(&models[0]);
+                        }
+                    }
+                    pw2.add_toast(adw::Toast::new(&format!(
+                        "Detected {} Ollama model(s).",
+                        models.len()
+                    )));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn2.set_sensitive(true);
+                    det2.set_subtitle(&err);
+                    pw2.add_toast(adw::Toast::new(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    btn2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
+    }
+    ollama_detected_row.add_suffix(&ollama_refresh_btn);
+
+    ollama_grp.add(&ollama_url_row);
+    ollama_grp.add(&ollama_model_row);
+    ollama_grp.add(&ollama_detected_row);
+    ai_page.add(&ollama_grp);
+
+    // 3D. OpenAI-Compatible Local Server Group
+    let oai_grp = adw::PreferencesGroup::builder()
+        .title("OpenAI-Compatible Local Server")
+        .description("Works with llama.cpp (llama-server), LM Studio, or Jan. Strictly restricted to loopback (127.0.0.1 / [::1] / localhost) and ignores HTTP_PROXY.")
+        .build();
+
+    let oai_url_row = adw::EntryRow::builder()
+        .title("Local Server Base URL (Loopback Only)")
+        .text(&ai_cfg.local_openai_url)
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        oai_url_row.connect_changed(move |e| {
+            let txt = e.text().to_string();
+            match validate_loopback_url(&txt) {
+                Ok(norm) => {
+                    e.remove_css_class("error");
+                    c.ctrl.config.borrow_mut().ai.local_openai_url = norm;
+                    c.ctrl.save_config();
+                }
+                Err(_) => e.add_css_class("error"),
+            }
+        });
+    }
+
+    let oai_model_row = adw::EntryRow::builder()
+        .title("Model ID")
+        .text(&ai_cfg.local_openai_model)
+        .build();
+    {
+        let c = Rc::clone(ctx);
+        oai_model_row.connect_changed(move |e| {
+            c.ctrl.config.borrow_mut().ai.local_openai_model = e.text().trim().to_string();
+            c.ctrl.save_config();
+        });
+    }
+
+    let oai_detected_row = adw::ActionRow::builder()
+        .title("Discover Server Models (/v1/models)")
+        .subtitle("Click Refresh to auto-detect loaded local models")
+        .use_markup(false)
+        .build();
+    let oai_refresh_btn = gtk4::Button::with_label("Refresh Models");
+    oai_refresh_btn.set_valign(gtk4::Align::Center);
+    {
+        let c = Rc::clone(ctx);
+        let pw = prefs_win.clone();
+        let det_row = oai_detected_row.clone();
+        let mod_row = oai_model_row.clone();
+        oai_refresh_btn.connect_clicked(move |btn| {
+            let url = c.ctrl.config.borrow().ai.local_openai_url.clone();
+            btn.set_sensitive(false);
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(list_local_models(AiProviderKind::OpenAiLocal, &url));
+            });
+            let btn2 = btn.clone();
+            let pw2 = pw.clone();
+            let det2 = det_row.clone();
+            let mod2 = mod_row.clone();
+            glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                Ok(Ok(models)) => {
+                    btn2.set_sensitive(true);
+                    if models.is_empty() {
+                        det2.set_subtitle("Server responded with 0 models.");
+                    } else {
+                        det2.set_subtitle(&format!("Available: {}", models.join(", ")));
+                        if mod2.text().trim().is_empty() {
+                            mod2.set_text(&models[0]);
+                        }
+                    }
+                    pw2.add_toast(adw::Toast::new(&format!(
+                        "Detected {} local server model(s).",
+                        models.len()
+                    )));
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    btn2.set_sensitive(true);
+                    det2.set_subtitle(&err);
+                    pw2.add_toast(adw::Toast::new(&err));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    btn2.set_sensitive(true);
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            });
+        });
+    }
+    oai_detected_row.add_suffix(&oai_refresh_btn);
+
+    oai_grp.add(&oai_url_row);
+    oai_grp.add(&oai_model_row);
+    oai_grp.add(&oai_detected_row);
+    ai_page.add(&oai_grp);
+
+    // Sync visible provider config group
+    let sync_groups = {
+        let g = gemini_grp.clone();
+        let cl = claude_grp.clone();
+        let o = ollama_grp.clone();
+        let oa = oai_grp.clone();
+        Rc::new(move |kind: AiProviderKind| {
+            g.set_visible(kind == AiProviderKind::Gemini);
+            cl.set_visible(kind == AiProviderKind::Anthropic);
+            o.set_visible(kind == AiProviderKind::Ollama);
+            oa.set_visible(kind == AiProviderKind::OpenAiLocal);
+        })
+    };
+    sync_groups(ai_cfg.provider);
+    {
+        let c = Rc::clone(ctx);
+        let sync = Rc::clone(&sync_groups);
+        provider_row.connect_selected_notify(move |r| {
+            let idx = r.selected() as usize;
+            if let Some(&kind) = provider_list.get(idx) {
+                c.ctrl.config.borrow_mut().ai.provider = kind;
+                c.ctrl.save_config();
+                sync(kind);
+            }
+        });
+    }
+
+    // 4. Privacy Guarantees summary group
+    let guar_grp = adw::PreferencesGroup::builder()
+        .title("Privacy Guarantees")
+        .build();
+    let guar_row = adw::ActionRow::builder()
+        .title("Never Sent by Filbert")
+        .subtitle(
+            "File contents • Real filenames • Usernames / $HOME paths • Extended attributes (origin URLs, tags, comments) • Existing rules in config.json • Zero network code in filbert-daemon.",
+        )
+        .use_markup(false)
+        .build();
+    guar_grp.add(&guar_row);
+    ai_page.add(&guar_grp);
+
+    ai_page
 }
 
 fn prompt_add_folder(ctx: &Rc<UiContext>) {

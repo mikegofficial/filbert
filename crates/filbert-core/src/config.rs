@@ -11,6 +11,7 @@ pub struct Config {
     pub folders: Vec<FolderWatch>,
     pub trash: TrashConfig,
     pub app_sweep: AppSweepConfig,
+    pub ai: AiSettings,
 }
 
 impl Default for Config {
@@ -31,6 +32,81 @@ impl Default for Config {
             folders,
             trash: TrashConfig::default(),
             app_sweep: AppSweepConfig::default(),
+            ai: AiSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    Gemini,
+    Anthropic,
+    Ollama,
+    OpenAiLocal,
+}
+
+impl AiProviderKind {
+    pub const ALL: &'static [AiProviderKind] = &[
+        Self::Gemini,
+        Self::Anthropic,
+        Self::Ollama,
+        Self::OpenAiLocal,
+    ];
+
+    pub fn is_cloud(self) -> bool {
+        matches!(self, Self::Gemini | Self::Anthropic)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini API (Cloud)",
+            Self::Anthropic => "Anthropic Claude API (Cloud)",
+            Self::Ollama => "Ollama (Local)",
+            Self::OpenAiLocal => "OpenAI-Compatible Server (Local)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini Cloud",
+            Self::Anthropic => "Claude Cloud",
+            Self::Ollama => "Local • Ollama",
+            Self::OpenAiLocal => "Local • OpenAI-Compat",
+        }
+    }
+}
+
+/// Non-secret AI Assistant preferences stored in `config.json`.
+/// API keys are NEVER stored here — they live exclusively in FreeDesktop Secret Service
+/// (or an explicit session-only in-memory slot in the GUI).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub enabled: bool,
+    pub hidden: bool,
+    pub provider: AiProviderKind,
+    pub gemini_model: String,
+    pub anthropic_model: String,
+    pub ollama_url: String,
+    pub ollama_model: String,
+    pub local_openai_url: String,
+    pub local_openai_model: String,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hidden: false,
+            provider: AiProviderKind::Ollama,
+            gemini_model: "gemini-3.5-flash-lite".into(),
+            anthropic_model: "claude-haiku-5-5".into(),
+            ollama_url: "http://127.0.0.1:11434".into(),
+            ollama_model: "gemma4:12b".into(),
+            local_openai_url: "http://127.0.0.1:8080".into(),
+            local_openai_model: String::new(),
         }
     }
 }
@@ -102,6 +178,14 @@ impl FolderWatch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleOrigin {
+    #[default]
+    User,
+    Ai,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
@@ -111,12 +195,18 @@ pub struct Rule {
     pub root_group: ConditionGroup,
     #[serde(default)]
     pub actions: Vec<Action>,
-    /// Optional password note for future encrypted PDF support.
+    /// Optional note / rationale for the rule.
     #[serde(default)]
     pub description: String,
     /// Stop descending deeper than this when DescendSubfolders is used.
     #[serde(default = "default_max_depth")]
     pub max_subfolder_depth: u32,
+    /// Provenance marker distinguishing user-authored rules from AI-proposed rules.
+    #[serde(default)]
+    pub origin: RuleOrigin,
+    /// Set to true once the user has explicitly confirmed enabling an AI-proposed rule.
+    #[serde(default)]
+    pub ai_confirmed: bool,
 }
 
 impl Rule {
@@ -129,7 +219,13 @@ impl Rule {
             actions: Vec::new(),
             description: String::new(),
             max_subfolder_depth: default_max_depth(),
+            origin: RuleOrigin::User,
+            ai_confirmed: false,
         }
+    }
+
+    pub fn has_trash_action(&self) -> bool {
+        self.actions.iter().any(|a| matches!(a, Action::MoveToTrash))
     }
 
     /// Validate a rule and return user-friendly error messages (used for UI highlighting).
@@ -227,7 +323,11 @@ fn validate_group(group: &ConditionGroup, path: &str, errors: &mut Vec<RuleValid
                         });
                     }
                 } else if matches!(cond.operator, Operator::MatchesRegex) {
-                    if let Err(e) = regex::Regex::new(&cond.value) {
+                    if let Err(e) = regex::RegexBuilder::new(&cond.value)
+                        .size_limit(crate::pattern::REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(crate::pattern::REGEX_SIZE_LIMIT)
+                        .build()
+                    {
                         errors.push(RuleValidationError {
                             location: format!("cond:{child_path}"),
                             message: format!("Invalid regex: {e}"),
@@ -1093,6 +1193,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 enabled: true,
                 description: "Prevents other rules from touching active browser downloads.".into(),
                 max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                 root_group: ConditionGroup::new(
                     MatchMode::Any,
                     vec![
@@ -1128,6 +1230,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     enabled: true,
                     description: "Moves images into Pictures organized by modification date.".into(),
                     max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![ConditionNode::Leaf(Condition::new(
@@ -1158,6 +1262,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 enabled: true,
                 description: "Keeps Downloads tidy by trashing stale installers.".into(),
                 max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![
@@ -1205,6 +1311,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     enabled: true,
                     description: "Detects invoice/receipt PDFs and archives them under Documents/Finance/YYYY.".into(),
                     max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![
@@ -1267,6 +1375,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     enabled: true,
                     description: "Automatically moves finished video files to your Videos folder.".into(),
                     max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![
@@ -1299,6 +1409,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 enabled: false,
                 description: "Disabled by default — enable if you want archives extracted automatically.".into(),
                 max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![ConditionNode::Leaf(Condition::new(
@@ -1321,6 +1433,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 enabled: false,
                 description: "Compresses older Screenshot files to save space.".into(),
                 max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![

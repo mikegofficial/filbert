@@ -88,6 +88,11 @@ button.nav-row-active:hover {
     color: alpha(currentColor, 0.68);
 }
 
+.status-pill-cloud {
+    background-color: alpha(@accent_color, 0.16);
+    color: @accent_color;
+}
+
 /* Compact Nautilus-style counter & status pills */
 .count-badge {
     border-radius: 999px;

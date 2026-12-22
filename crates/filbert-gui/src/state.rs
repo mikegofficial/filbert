@@ -4,16 +4,26 @@ use filbert_core::ipc::{send_request, DaemonStatus, IpcRequest, IpcResponse};
 use filbert_core::store::{ActivityEntry, ActivityStatus, AppState, StorePaths};
 use filbert_core::trash::{empty_trash, scan_trash, sweep_trash, TrashPaths, TrashReport, TrashStats};
 use filbert_core::undo::{apply_undo, UndoReport};
-use filbert_core::Config;
-use std::cell::RefCell;
+use filbert_core::{AiProviderKind, Config};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
+use zeroize::Zeroizing;
 
 pub struct AppController {
     pub paths: StorePaths,
     pub trash: TrashPaths,
     pub config: RefCell<Config>,
     pub state: RefCell<AppState>,
+    /// Explicit session-only in-memory fallback for API keys if Secret Service is unavailable.
+    /// Zeroized on drop; never serialized to disk.
+    pub session_keys: RefCell<HashMap<AiProviderKind, Zeroizing<String>>>,
+    /// Number of cloud AI calls sent in this GUI session (soft cap at 30 with confirm).
+    pub cloud_requests_session: Cell<u32>,
+    /// Timestamp of the last cloud AI send (enforces 3-second cooldown against double-clicks).
+    pub last_cloud_send: RefCell<Option<Instant>>,
 }
 
 impl AppController {
@@ -33,6 +43,9 @@ impl AppController {
             trash: TrashPaths::default_xdg(),
             config: RefCell::new(config),
             state: RefCell::new(state),
+            session_keys: RefCell::new(HashMap::new()),
+            cloud_requests_session: Cell::new(0),
+            last_cloud_send: RefCell::new(None),
         }
     }
 

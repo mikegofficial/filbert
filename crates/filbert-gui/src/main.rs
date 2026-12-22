@@ -1,5 +1,8 @@
+mod ai_client;
+mod ai_dialog;
 mod app;
 mod rule_editor;
+mod secrets;
 mod state;
 
 use filbert_core::ipc::{send_request, IpcRequest, IpcResponse};

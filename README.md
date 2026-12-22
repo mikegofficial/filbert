@@ -26,16 +26,21 @@ Filbert splits automation into two lightweight Rust binaries:
 - **Automatic XDG Trash Management** — Enforce max age (days) and/or max total size (oldest-first eviction) on `~/.local/share/Trash`, with dry-run preview and one-click empty.
 - **Linux App Sweep** — Monitors installed Flatpaks, RPMs, and AppImages against a baseline snapshot, flags orphaned `~/.var/app/<id>` data and broken `.desktop` launchers, and lets you safely review and move selected leftovers to Trash (never auto-deletes).
 - **Templates & Portability** — Includes 7 ready-made starter rules (Ignore Incomplete Downloads, Sort Images by Year/Month, Trash Old Installers, File Invoices & Receipts, Sort Videos, Auto-Extract Archives, Archive Stale Screenshots), plus JSON Import/Export and drag-and-drop folders onto the sidebar.
+- **Optional Privacy-First AI Rule Assistant** — Describe rules in plain English or get folder organization suggestions using **local Ollama** (`gemma4:12b`, `qwen3.5:2b`), **local OpenAI-compatible servers** (`llama.cpp`, LM Studio, Jan — restricted to loopback), **Google Gemini API**, or **Anthropic Claude API**.
+  - `filbert-daemon` has **zero** HTTP, TLS, or keyring dependencies and stays 100% offline.
+  - Folder suggestions send **structural metadata only** (redacted filename shapes, counts, and size/age buckets — never file contents, real filenames, xattrs, or existing rules).
+  - Every cloud call requires approving the **exact literal JSON payload** first; API keys are stored in **FreeDesktop Secret Service** (GNOME Keyring / Fedora 45+ `oo7-daemon` / KeePassXC) with an explicit session-only in-memory fallback and never written to `config.json`. *(Note: any app in the same unlocked desktop session can read Secret Service items — use a scoped API key or workspace spend limit.)*
+  - Generated rules always start **disabled** with local dry-run match counts, forbid shell scripts / app launches / overwrites, enforce symlink-safe destination allowlists, and require explicit review & confirmation for any **Move to Trash** rule.
 
 ## Quick Install on Fedora (Wayland)
 
 ### 1. Install dependencies
 
 ```bash
-sudo dnf install gtk4-devel libadwaita-devel cargo rust gcc pkg-config libnotify poppler-utils
+sudo dnf install gtk4-devel libadwaita-devel dbus-devel cmake cargo rust gcc pkg-config libnotify poppler-utils
 ```
 
-*(Note: `libnotify` enables desktop notifications and `poppler-utils` enables PDF text matching via `pdftotext`.)*
+*(Note: `dbus-devel` enables FreeDesktop Secret Service key storage for the optional AI Assistant, `libnotify` enables desktop notifications, and `poppler-utils` enables PDF text matching via `pdftotext`.)*
 
 ### 2. Clone, build & install
 

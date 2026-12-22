@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-isolation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK4, Libadwaita, and DBus dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev cmake pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+      - name: Verify filbert-daemon remains network-free, TLS-free, and keyring-free
+        run: |
+          TREE=$(cargo tree -p filbert-daemon)
+          for banned in ureq rustls keyring openssl native-tls dbus-secret-service; do
+            if echo "$TREE" | grep -q "$banned"; then
+              echo "ERROR: filbert-daemon unexpectedly depends on $banned!"
+              exit 1
+            fi
+          done
+          echo "OK: filbert-daemon dependency tree is strictly offline."
+
+  supply-chain:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

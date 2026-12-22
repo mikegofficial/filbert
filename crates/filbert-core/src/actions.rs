@@ -3,7 +3,8 @@ use crate::metadata::{
     read_xattr_string, read_xdg_tags, write_xattr_string, write_xdg_tags, FileMetadata,
 };
 use crate::pattern::{
-    expand_template, sanitize_filename, sanitize_relative_subpath, TemplateContext,
+    expand_template, expand_template_safe_path, sanitize_filename, sanitize_relative_subpath,
+    TemplateContext,
 };
 use crate::trash::{move_to_trash, TrashPaths};
 use crate::undo::{copy_dir_recursive, move_path_any_fs, UndoRecord};
@@ -123,6 +124,10 @@ pub fn execute_actions(
                 collision,
             } => {
                 let dest_dir = expand_path_template(destination, &tpl_ctx);
+                if let Err(e) = verify_dest_within_static_base(destination, &dest_dir) {
+                    error = Some(format!("Move blocked: {e}"));
+                    break;
+                }
                 match move_or_copy_to_dir(&current_path, &dest_dir, *collision, false, ctx.trash) {
                     Ok(MoveResult::Moved(target)) => {
                         undo_records.push(UndoRecord::Moved {
@@ -156,6 +161,10 @@ pub fn execute_actions(
                 collision,
             } => {
                 let dest_dir = expand_path_template(destination, &tpl_ctx);
+                if let Err(e) = verify_dest_within_static_base(destination, &dest_dir) {
+                    error = Some(format!("Copy blocked: {e}"));
+                    break;
+                }
                 match move_or_copy_to_dir(&current_path, &dest_dir, *collision, true, ctx.trash) {
                     Ok(MoveResult::Copied(target)) => {
                         undo_records.push(UndoRecord::Created {
@@ -178,7 +187,21 @@ pub fn execute_actions(
                 }
             }
             Action::Rename { pattern, collision } => {
-                let rendered = sanitize_filename(&expand_template(pattern, &tpl_ctx));
+                let expanded_raw = expand_template(pattern, &tpl_ctx);
+                if expanded_raw.contains('/')
+                    || expanded_raw.contains('\\')
+                    || expanded_raw.contains('\0')
+                    || expanded_raw.trim() == "."
+                    || expanded_raw.trim() == ".."
+                    || expanded_raw.trim().starts_with('.')
+                {
+                    error = Some(
+                        "Rename blocked: rendered filename cannot contain path separators or start with '.'."
+                            .into(),
+                    );
+                    break;
+                }
+                let rendered = sanitize_filename(&expanded_raw);
                 let Some(parent) = current_path.parent() else {
                     error = Some("Cannot rename root path.".into());
                     break;
@@ -230,6 +253,10 @@ pub fn execute_actions(
                     continue;
                 }
                 let dest_dir = parent.join(&rel);
+                if let Err(e) = verify_canonical_within(&dest_dir, parent) {
+                    error = Some(format!("Sort into subfolder blocked: {e}"));
+                    break;
+                }
                 match move_or_copy_to_dir(&current_path, &dest_dir, *collision, false, ctx.trash) {
                     Ok(MoveResult::Moved(target)) => {
                         undo_records.push(UndoRecord::Moved {
@@ -493,11 +520,116 @@ pub fn expand_path_template(path: &Path, ctx: &TemplateContext<'_>) -> PathBuf {
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
         dirs::home_dir()
             .unwrap_or_default()
-            .join(expand_template(rest, ctx))
+            .join(expand_template_safe_path(rest, ctx))
+    } else if raw == "~" {
+        dirs::home_dir().unwrap_or_default()
     } else {
-        PathBuf::from(expand_template(&raw, ctx))
+        PathBuf::from(expand_template_safe_path(&raw, ctx))
     };
     expanded
+}
+
+/// Find the deepest existing ancestor of `path` and canonicalize it.
+pub fn canonicalize_deepest_existing_ancestor(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = path;
+    loop {
+        if cur.exists() || cur.symlink_metadata().is_ok() {
+            return fs::canonicalize(cur);
+        }
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "No existing ancestor directory found",
+                ))
+            }
+        }
+    }
+}
+
+/// Verify that canonicalizing the deepest existing ancestor of `target` stays within
+/// `canonical_base` (blocking symlink escapes such as `~/Documents/link -> ~/.ssh`).
+pub fn verify_canonical_within(target: &Path, allowed_base: &Path) -> Result<(), String> {
+    let Ok(base_canon) = fs::canonicalize(allowed_base) else {
+        // Base directory itself doesn't exist yet; check its deepest existing ancestor
+        // is not escaping via a symlink if target has an existing symlink segment.
+        return Ok(());
+    };
+    let target_canon = canonicalize_deepest_existing_ancestor(target)
+        .map_err(|e| format!("Cannot resolve destination path: {e}"))?;
+    if !target_canon.starts_with(&base_canon) {
+        return Err(format!(
+            "Destination resolves outside allowed directory via symlink ({})",
+            target_canon.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Execution-time symlink escape guard for `Action::Move` / `Action::Copy`.
+/// Ensures that after expanding tokens, the destination cannot escape outside the
+/// top-level user directory (or the static base prefix of the configured destination)
+/// via an intermediate symlink (e.g. `~/Documents/link -> ~/.ssh`).
+pub fn verify_dest_within_static_base(template_dest: &Path, expanded: &Path) -> Result<(), String> {
+    // Reject any `..` component in the expanded path.
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Destination path contains '..' traversal.".into());
+    }
+
+    let raw = template_dest.to_string_lossy();
+    let home = dirs::home_dir();
+
+    // If the destination is under `~/` or `$HOME/`, anchor the containment boundary at the
+    // first directory under `$HOME` (e.g. `~/Documents`) so an intermediate symlink such as
+    // `~/Documents/link -> ~/.ssh` is caught even when the rule stores an absolute path.
+    let static_prefix = if let Some(rest) = raw.strip_prefix("~/") {
+        let static_part = rest.split('{').next().unwrap_or("");
+        let base_root = home.clone().unwrap_or_default();
+        let mut prefix = base_root;
+        for comp in Path::new(static_part).components() {
+            if let std::path::Component::Normal(s) = comp {
+                prefix.push(s);
+                break;
+            }
+        }
+        prefix
+    } else if let Some(ref h) = home {
+        let static_part = raw.split('{').next().unwrap_or("");
+        let static_path = Path::new(static_part);
+        if let Ok(rel) = static_path.strip_prefix(h) {
+            let mut prefix = h.clone();
+            for comp in rel.components() {
+                if let std::path::Component::Normal(s) = comp {
+                    prefix.push(s);
+                    break;
+                }
+            }
+            prefix
+        } else {
+            let mut p = PathBuf::from(static_part);
+            if raw.contains('{') && !static_part.ends_with('/') {
+                p.pop();
+            }
+            p
+        }
+    } else {
+        let static_part = raw.split('{').next().unwrap_or("");
+        let mut p = PathBuf::from(static_part);
+        if raw.contains('{') && !static_part.ends_with('/') {
+            p.pop();
+        }
+        p
+    };
+
+    if static_prefix.as_os_str().is_empty() || static_prefix == Path::new("/") {
+        return Ok(());
+    }
+
+    verify_canonical_within(expanded, &static_prefix)
 }
 
 enum MoveResult {

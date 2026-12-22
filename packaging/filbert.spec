@@ -10,7 +10,9 @@ Source0:        %{name}-%{version}.tar.gz
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc
+BuildRequires:  cmake
 BuildRequires:  pkg-config
+BuildRequires:  dbus-devel
 BuildRequires:  gtk4-devel >= 4.12
 BuildRequires:  libadwaita-devel >= 1.5
 BuildRequires:  systemd-rpm-macros

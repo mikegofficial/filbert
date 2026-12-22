@@ -30,6 +30,9 @@ libc = "0.2"
 tempfile = "3.14"
 gtk4 = { version = "0.9", features = ["v4_12"] }
 libadwaita = { version = "0.7", features = ["v1_5"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+zeroize = "1.8"
 filbert-core = { path = "crates/filbert-core" }
 
 [profile.release]

@@ -78,6 +78,18 @@ pub fn evaluate_rule(
     last_matched: Option<DateTime<Utc>>,
     text_cache: &mut Option<Option<String>>,
 ) -> EvaluationResult {
+    evaluate_rule_safe(rule, meta, last_matched, text_cache, true)
+}
+
+/// Evaluate a rule with explicit control over whether `PassesShellScript` conditions
+/// are permitted to spawn a shell. AI dry-run previews always pass `allow_shell = false`.
+pub fn evaluate_rule_safe(
+    rule: &Rule,
+    meta: &FileMetadata,
+    last_matched: Option<DateTime<Utc>>,
+    text_cache: &mut Option<Option<String>>,
+    allow_shell: bool,
+) -> EvaluationResult {
     let mut captures = HashMap::new();
     let mut traces = Vec::new();
     let matched = eval_group(
@@ -85,6 +97,7 @@ pub fn evaluate_rule(
         meta,
         last_matched,
         text_cache,
+        allow_shell,
         &mut captures,
         &mut traces,
     );
@@ -100,6 +113,7 @@ fn eval_group(
     meta: &FileMetadata,
     last_matched: Option<DateTime<Utc>>,
     text_cache: &mut Option<Option<String>>,
+    allow_shell: bool,
     captures: &mut HashMap<String, String>,
     traces: &mut Vec<ConditionTrace>,
 ) -> bool {
@@ -111,7 +125,14 @@ fn eval_group(
         let mut local_caps = HashMap::new();
         let ok = match node {
             ConditionNode::Leaf(cond) => {
-                let tr = eval_condition(cond, meta, last_matched, text_cache, &mut local_caps);
+                let tr = eval_condition(
+                    cond,
+                    meta,
+                    last_matched,
+                    text_cache,
+                    allow_shell,
+                    &mut local_caps,
+                );
                 let ok = tr.matched;
                 traces.push(tr);
                 ok
@@ -123,6 +144,7 @@ fn eval_group(
                     meta,
                     last_matched,
                     text_cache,
+                    allow_shell,
                     &mut local_caps,
                     &mut sub_traces,
                 );
@@ -154,6 +176,7 @@ fn eval_condition(
     meta: &FileMetadata,
     last_matched: Option<DateTime<Utc>>,
     text_cache: &mut Option<Option<String>>,
+    allow_shell: bool,
     captures: &mut HashMap<String, String>,
 ) -> ConditionTrace {
     let desc = format!(
@@ -313,7 +336,13 @@ fn eval_condition(
         ConditionTarget::IsLocked => eval_bool(meta.is_locked, cond.operator),
         ConditionTarget::IsDirectory => eval_bool(meta.is_dir, cond.operator),
         ConditionTarget::PassesShellScript => {
-            if cond.value.trim().is_empty() {
+            if !allow_shell {
+                (
+                    false,
+                    "(blocked in safe preview)".into(),
+                    Some("Shell script conditions are disabled in safe preview mode".into()),
+                )
+            } else if cond.value.trim().is_empty() {
                 (false, "(empty script)".into(), Some("Empty command".into()))
             } else {
                 match Command::new("sh")
@@ -472,6 +501,8 @@ fn eval_string_condition(
         }
         Operator::MatchesRegex => match RegexBuilder::new(value)
             .case_insensitive(!case_sensitive)
+            .size_limit(crate::pattern::REGEX_SIZE_LIMIT)
+            .dfa_size_limit(crate::pattern::REGEX_SIZE_LIMIT)
             .build()
         {
             Ok(re) => {
@@ -776,6 +807,8 @@ mod tests {
             enabled: true,
             description: String::new(),
             max_subfolder_depth: 2,
+            origin: crate::config::RuleOrigin::User,
+            ai_confirmed: false,
             root_group: ConditionGroup::new(
                 MatchMode::All,
                 vec![
@@ -862,6 +895,8 @@ mod tests {
             enabled: true,
             description: String::new(),
             max_subfolder_depth: 1,
+            origin: crate::config::RuleOrigin::User,
+            ai_confirmed: false,
             root_group: ConditionGroup::new(
                 MatchMode::All,
                 vec![ConditionNode::Leaf(Condition::with_time(
