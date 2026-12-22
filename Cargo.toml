@@ -22,7 +22,7 @@ uuid = { version = "1.11", features = ["v4"] }
 xattr = "1.3"
 walkdir = "2.5"
 dirs = "5.0"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1.0"
 tar = "0.4"
 notify = "6.1"
