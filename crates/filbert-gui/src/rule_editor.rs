@@ -975,7 +975,7 @@ fn build_action_card(
     let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let num_badge = gtk4::Label::new(Some(&format!("{}", idx + 1)));
     num_badge.add_css_class("count-badge");
-    num_badge.add_css_class("badge-amber");
+    num_badge.add_css_class("badge-accent");
     hdr.append(&num_badge);
 
     let title = gtk4::Label::builder()

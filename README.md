@@ -4,11 +4,11 @@ A fast, native Linux (**Fedora Wayland / GTK4 / Libadwaita**) automated file org
 
 > **Note:** Filbert is an independent open-source Linux application and is not affiliated with, sponsored by, or endorsed by Noodlesoft, LLC.
 
-## Screenshot
+## Screenshots
 
-<p align="center">
-  <img src="docs/screenshots/main.png" alt="Filbert Main Window" width="820">
-</p>
+| Dark Mode | Light Mode |
+| :---: | :---: |
+| ![Filbert Dark Mode](docs/screenshots/main.png) | ![Filbert Light Mode](docs/screenshots/light.png) |
 
 ## Why Filbert?
 

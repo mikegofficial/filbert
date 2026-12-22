@@ -29,6 +29,9 @@ struct UiContext {
     ctrl: Rc<AppController>,
     active_view: RefCell<ActiveView>,
     sidebar_folders_box: gtk4::ListBox,
+    nav_trash_btn: gtk4::Button,
+    nav_sweep_btn: gtk4::Button,
+    nav_activity_btn: gtk4::Button,
     content_host: gtk4::Box,
     status_pill: gtk4::Button,
     pause_btn: gtk4::Button,
@@ -37,7 +40,7 @@ struct UiContext {
     activity_status_filter: RefCell<Option<ActivityStatus>>,
     last_app_sweep: RefCell<Option<AppSweepScanResult>>,
     selected_sweep_paths: RefCell<HashSet<PathBuf>>,
-    content_title: adw::WindowTitle,
+    pathbar_host: gtk4::Box,
 }
 
 impl UiContext {
@@ -132,8 +135,10 @@ pub fn build_main_window(app: &adw::Application) {
     // ===== CONTENT =====
     let content_toolbar = adw::ToolbarView::new();
     let content_header = adw::HeaderBar::new();
-    let content_title = adw::WindowTitle::new("Filbert", "");
-    content_header.set_title_widget(Some(&content_title));
+    let pathbar_host = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    pathbar_host.add_css_class("nautilus-pathbar");
+    pathbar_host.set_valign(gtk4::Align::Center);
+    content_header.set_title_widget(Some(&pathbar_host));
 
     let status_pill = gtk4::Button::with_label("● Checking…");
     status_pill.add_css_class("flat");
@@ -203,6 +208,9 @@ pub fn build_main_window(app: &adw::Application) {
         ctrl,
         active_view: RefCell::new(initial_view),
         sidebar_folders_box: sidebar_folders_box.clone(),
+        nav_trash_btn: nav_trash_btn.clone(),
+        nav_sweep_btn: nav_sweep_btn.clone(),
+        nav_activity_btn: nav_activity_btn.clone(),
         content_host,
         status_pill: status_pill.clone(),
         pause_btn: pause_btn.clone(),
@@ -211,7 +219,7 @@ pub fn build_main_window(app: &adw::Application) {
         activity_status_filter: RefCell::new(None),
         last_app_sweep: RefCell::new(None),
         selected_sweep_paths: RefCell::new(HashSet::new()),
-        content_title,
+        pathbar_host,
     });
 
     // Drag-and-drop folders onto the sidebar to add them as watched folders!
@@ -422,7 +430,67 @@ fn make_sidebar_nav_button(icon_name: &str, label: &str) -> gtk4::Button {
     row.append(&lbl);
     let btn = gtk4::Button::builder().child(&row).build();
     btn.add_css_class("flat");
+    btn.add_css_class("nav-row");
     btn
+}
+
+fn folder_symbolic_icon(name: &str, enabled: bool) -> &'static str {
+    if !enabled {
+        return "action-unavailable-symbolic";
+    }
+    match name.to_lowercase().as_str() {
+        "downloads" => "folder-download-symbolic",
+        "desktop" => "user-desktop-symbolic",
+        "documents" => "folder-documents-symbolic",
+        "pictures" | "photos" => "folder-pictures-symbolic",
+        "videos" | "movies" => "folder-videos-symbolic",
+        "music" => "folder-music-symbolic",
+        _ => "folder-symbolic",
+    }
+}
+
+fn set_pathbar_title(ctx: &UiContext, icon_name: &str, title: &str) {
+    clear_box(&ctx.pathbar_host);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(15);
+    let lbl = gtk4::Label::new(Some(title));
+    lbl.add_css_class("nautilus-path-current");
+    ctx.pathbar_host.append(&icon);
+    ctx.pathbar_host.append(&lbl);
+}
+
+fn set_pathbar_folder(ctx: &UiContext, folder: &FolderWatch) {
+    clear_box(&ctx.pathbar_host);
+    let icon = gtk4::Image::from_icon_name(folder_symbolic_icon(&folder.name, folder.enabled));
+    icon.set_pixel_size(15);
+    ctx.pathbar_host.append(&icon);
+
+    let display = abbreviate_path(&folder.path);
+    let raw_parts: Vec<&str> = display.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_parts.is_empty() {
+        let lbl = gtk4::Label::new(Some(&folder.name));
+        lbl.add_css_class("nautilus-path-current");
+        ctx.pathbar_host.append(&lbl);
+        return;
+    }
+
+    // Show at most the last 3 segments (like Nautilus breadcrumb bar).
+    let start = raw_parts.len().saturating_sub(3);
+    for (i, part) in raw_parts[start..].iter().enumerate() {
+        if i > 0 {
+            let sep = gtk4::Label::new(Some("/"));
+            sep.add_css_class("nautilus-path-sep");
+            ctx.pathbar_host.append(&sep);
+        }
+        let label_text = if *part == "~" { "Home" } else { *part };
+        let seg = gtk4::Label::new(Some(label_text));
+        if i + 1 == raw_parts[start..].len() {
+            seg.add_css_class("nautilus-path-current");
+        } else {
+            seg.add_css_class("nautilus-path-seg");
+        }
+        ctx.pathbar_host.append(&seg);
+    }
 }
 
 fn refresh_daemon_pill(ctx: &Rc<UiContext>) {
@@ -470,6 +538,19 @@ fn render_sidebar_folders(ctx: &Rc<UiContext>) {
     let folders = ctx.ctrl.config.borrow().folders.clone();
     let active = ctx.active_view.borrow().clone();
 
+    // Update active state on system sidebar rows (Nautilus neutral pill highlight).
+    for (btn, target) in [
+        (&ctx.nav_trash_btn, ActiveView::Trash),
+        (&ctx.nav_sweep_btn, ActiveView::AppSweep),
+        (&ctx.nav_activity_btn, ActiveView::Activity),
+    ] {
+        if active == target {
+            btn.add_css_class("nav-row-active");
+        } else {
+            btn.remove_css_class("nav-row-active");
+        }
+    }
+
     if folders.is_empty() {
         let lbl = gtk4::Label::builder()
             .label("Drop a folder here\nor click + above")
@@ -484,12 +565,8 @@ fn render_sidebar_folders(ctx: &Rc<UiContext>) {
     }
 
     for folder in folders {
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        let icon = gtk4::Image::from_icon_name(if folder.enabled {
-            "folder-symbolic"
-        } else {
-            "action-unavailable-symbolic"
-        });
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let icon = gtk4::Image::from_icon_name(folder_symbolic_icon(&folder.name, folder.enabled));
         let name = gtk4::Label::builder()
             .label(&folder.name)
             .xalign(0.0)
@@ -505,8 +582,9 @@ fn render_sidebar_folders(ctx: &Rc<UiContext>) {
 
         let btn = gtk4::Button::builder().child(&row).build();
         btn.add_css_class("flat");
+        btn.add_css_class("nav-row");
         if active == ActiveView::Folder(folder.id.clone()) {
-            btn.add_css_class("accent");
+            btn.add_css_class("nav-row-active");
         }
         let c = Rc::clone(ctx);
         let fid = folder.id.clone();
@@ -531,8 +609,7 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
         .find(|f| f.id == folder_id)
         .cloned();
     let Some(folder) = folder_opt else {
-        ctx.content_title.set_title("Filbert");
-        ctx.content_title.set_subtitle("");
+        set_pathbar_title(ctx, "folder-symbolic", "Filbert");
         let empty = adw::StatusPage::builder()
             .icon_name("folder-symbolic")
             .title("No Watched Folders")
@@ -548,9 +625,7 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
         return;
     };
 
-    ctx.content_title.set_title(&folder.name);
-    ctx.content_title
-        .set_subtitle(&abbreviate_path(&folder.path));
+    set_pathbar_folder(ctx, &folder);
 
     // Folder header card
     let folder_group = adw::PreferencesGroup::new();
@@ -558,7 +633,10 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
         .title(&folder.name)
         .subtitle(folder.path.to_string_lossy())
         .build();
-    header_row.add_prefix(&gtk4::Image::from_icon_name("folder-symbolic"));
+    header_row.add_prefix(&gtk4::Image::from_icon_name(folder_symbolic_icon(
+        &folder.name,
+        folder.enabled,
+    )));
 
     let sw = gtk4::Switch::builder()
         .active(folder.enabled)
@@ -981,9 +1059,7 @@ fn render_folder_view(ctx: &Rc<UiContext>, folder_id: &str) {
 
 fn render_trash_view(ctx: &Rc<UiContext>) {
     clear_box(&ctx.content_host);
-    ctx.content_title.set_title("Trash Management");
-    ctx.content_title
-        .set_subtitle("Automatic Freedesktop XDG Trash cleanup");
+    set_pathbar_title(ctx, "user-trash-symbolic", "Trash");
 
     let stats = ctx.ctrl.scan_trash();
     let cfg = ctx.ctrl.config.borrow().trash.clone();
@@ -1176,9 +1252,7 @@ fn render_trash_view(ctx: &Rc<UiContext>) {
 
 fn render_app_sweep_view(ctx: &Rc<UiContext>) {
     clear_box(&ctx.content_host);
-    ctx.content_title.set_title("App Sweep");
-    ctx.content_title
-        .set_subtitle("Detect removed Flatpaks, RPMs, AppImages & orphaned data");
+    set_pathbar_title(ctx, "edit-clear-all-symbolic", "App Sweep");
 
     let cfg = ctx.ctrl.config.borrow().app_sweep.clone();
     let settings = adw::PreferencesGroup::builder()
@@ -1371,9 +1445,7 @@ fn render_app_sweep_view(ctx: &Rc<UiContext>) {
 
 fn render_activity_view(ctx: &Rc<UiContext>) {
     clear_box(&ctx.content_host);
-    ctx.content_title.set_title("Activity Log");
-    ctx.content_title
-        .set_subtitle("History of processed files with one-click Undo / Revert");
+    set_pathbar_title(ctx, "document-open-recent-symbolic", "Activity Log");
 
     let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let search = gtk4::SearchEntry::builder()

@@ -1,48 +1,41 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2e261d"/>
-      <stop offset="100%" stop-color="#17120e"/>
+    <linearGradient id="folderBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#438de6"/>
+      <stop offset="100%" stop-color="#1c71d8"/>
     </linearGradient>
-    <linearGradient id="nut" x1="0.2" y1="0.1" x2="0.85" y2="0.95">
-      <stop offset="0%" stop-color="#f0bc6a"/>
-      <stop offset="52%" stop-color="#c97d28"/>
-      <stop offset="100%" stop-color="#844714"/>
+    <linearGradient id="folderFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#99c1f1"/>
+      <stop offset="12%" stop-color="#62a0ea"/>
+      <stop offset="100%" stop-color="#3584e4"/>
     </linearGradient>
-    <linearGradient id="cap" x1="0" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#86582c"/>
-      <stop offset="100%" stop-color="#492c13"/>
+    <linearGradient id="folderBottom" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c71d8"/>
+      <stop offset="100%" stop-color="#1a5fb4"/>
     </linearGradient>
-    <linearGradient id="sheen" x1="0" y1="0" x2="0.6" y2="1">
-      <stop offset="0%" stop-color="#fff5de" stop-opacity="0.58"/>
-      <stop offset="100%" stop-color="#fff5de" stop-opacity="0.0"/>
-    </linearGradient>
-    <clipPath id="nutClip">
-      <path d="M64 38 C86 38, 97 56, 95 77 C93 95, 79 106, 64 106 C49 106, 35 95, 33 77 C31 56, 42 38, 64 38 Z"/>
-    </clipPath>
-    <filter id="shadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000000" flood-opacity="0.5"/>
+    <filter id="emblemShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="1.2" flood-color="#0f3e78" flood-opacity="0.35"/>
     </filter>
   </defs>
 
-  <!-- Rounded app icon base -->
-  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
-  <rect x="9" y="9" width="110" height="110" rx="25" fill="none" stroke="#eab564" stroke-opacity="0.26" stroke-width="2"/>
+  <!-- Back tab (Adwaita/Nautilus folder silhouette) -->
+  <path d="M22 18 H50 C54 18, 56 20, 60 25 L64 29 H106 C112 29, 116 33, 116 39 V98 C116 105, 111 110, 104 110 H24 C17 110, 12 105, 12 98 V28 C12 22, 16 18, 22 18 Z" fill="url(#folderBack)"/>
 
-  <!-- Subtle stacked folder tabs behind nut symbolizing automated filing -->
-  <rect x="29" y="34" width="70" height="14" rx="6" fill="#4f3923" opacity="0.48"/>
-  <rect x="23" y="42" width="82" height="18" rx="7" fill="#6b4b2a" opacity="0.58"/>
+  <!-- Subtle inner sheet peeking out -->
+  <rect x="20" y="34" width="88" height="16" rx="4" fill="#ffffff" opacity="0.22"/>
 
-  <!-- Filbert / Hazelnut body -->
-  <g filter="url(#shadow)">
-    <path d="M64 38 C86 38, 97 56, 95 77 C93 95, 79 106, 64 106 C49 106, 35 95, 33 77 C31 56, 42 38, 64 38 Z" fill="url(#nut)"/>
-    <g clip-path="url(#nutClip)">
-      <ellipse cx="48" cy="70" rx="11" ry="20" transform="rotate(-14 48 70)" fill="url(#sheen)"/>
-      <ellipse cx="64" cy="103" rx="16" ry="7" fill="#f7e0b5" opacity="0.28"/>
-    </g>
+  <!-- Front folder body -->
+  <rect x="12" y="39" width="104" height="71" rx="10" fill="url(#folderFront)"/>
+  <!-- Bottom bevel matching Adwaita Files icon -->
+  <path d="M12 96 H116 V100 C116 105.5, 111.5 110, 106 110 H22 C16.5 110, 12 105.5, 12 100 Z" fill="url(#folderBottom)" opacity="0.55"/>
+
+  <!-- Crisp Filbert / Hazelnut embossed emblem matching Nautilus folder emblems -->
+  <g filter="url(#emblemShadow)" fill="#1a5fb4" opacity="0.88">
+    <!-- Nut body -->
+    <path d="M64 59 C76 59, 83 68, 82 80 C81 91, 73 97, 64 98 C55 97, 47 91, 46 80 C45 68, 52 59, 64 59 Z" fill="#eaf3fc"/>
     <!-- Scalloped cupule cap -->
-    <path d="M33 57 C37 38, 49 28, 64 28 C79 28, 91 38, 95 57 C87 51, 79 59, 72 52 C67 59, 61 59, 56 52 C49 59, 41 51, 33 57 Z" fill="url(#cap)"/>
-    <!-- Tiny stem -->
-    <path d="M64 28 C64 20, 68 17, 73 17" fill="none" stroke="#996a3b" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M46 70 C48 59, 55 53, 64 53 C73 53, 80 59, 82 70 C77 67, 73 71, 69 67 C66 71, 62 71, 59 67 C55 71, 51 67, 46 70 Z" fill="#cfe4fa"/>
+    <!-- Stem -->
+    <path d="M64 53 C64 49, 66.5 47, 69.5 47" fill="none" stroke="#cfe4fa" stroke-width="3.2" stroke-linecap="round"/>
   </g>
 </svg>
