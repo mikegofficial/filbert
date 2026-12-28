@@ -4,6 +4,7 @@ members = [
     "crates/filbert-core",
     "crates/filbert-daemon",
     "crates/filbert-gui",
+    "crates/filbert-mcp",
 ]
 
 [workspace.package]

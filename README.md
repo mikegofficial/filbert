@@ -105,6 +105,22 @@ cargo run -p filbert-gui
 - **Action templates (Rename / Sort / Notify):** `{name}`, `{ext}`, `{fullname}`, `{parent}`, `{kind}`, `{size}`, `{counter}`, `{counter:3}`, `{date_now:%Y-%m-%d}`, `{date_modified:%Y}`, `{date_modified:%m}`, `{date_added:%Y-%m}`, `{rule}`, `{folder}`, plus any custom capture (`{vendor}`).
 - **Modifiers:** `|lower`, `|upper`, `|title`, `|trim`, `|slug`, `|max:N`, `|replace:old:new`.
 
+## Optional MCP Server (`filbert-mcp`)
+
+Prefer using your own agentic IDE or MCP client (Claude Desktop, Cursor, VS Code, Zed, Antigravity)? Filbert ships an optional, offline stdio MCP server binary (`~/.local/bin/filbert-mcp`) with zero network, TLS, keyring, or async runtime dependencies:
+
+```json
+{
+  "mcpServers": {
+    "filbert": {
+      "command": "filbert-mcp"
+    }
+  }
+}
+```
+
+It exposes 7 allowlisted tools (`get_status`, `list_folders`, `get_folder_summary`, `get_rule_schema`, `validate_proposals`, `stage_rule`, and `get_activity`). All folder metadata and activity logs are redacted via `filbert-core::ai_privacy` (never exposing real filenames, contents, xattrs, or `/home/<user>` paths), no destructive/execution tools are exposed, and every staged rule is saved **disabled** for human review in Filbert.
+
 ## Fedora RPM Packaging
 
 An RPM spec file is included at [`packaging/filbert.spec`](packaging/filbert.spec).

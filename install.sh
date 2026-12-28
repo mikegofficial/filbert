@@ -14,6 +14,7 @@ cargo build --release --workspace
 echo "==> Installing binaries and desktop integration to $PREFIX..."
 install -Dm755 target/release/filbert "$BIN_DIR/filbert"
 install -Dm755 target/release/filbert-daemon "$BIN_DIR/filbert-daemon"
+install -Dm755 target/release/filbert-mcp "$BIN_DIR/filbert-mcp"
 install -Dm644 data/io.github.mikegofficial.Filbert.desktop "$APP_DIR/io.github.mikegofficial.Filbert.desktop"
 install -Dm644 data/icons/hicolor/scalable/apps/io.github.mikegofficial.Filbert.svg "$ICON_DIR/io.github.mikegofficial.Filbert.svg"
 install -Dm644 data/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.png "$PREFIX/share/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.png"

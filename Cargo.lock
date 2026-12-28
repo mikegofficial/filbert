@@ -664,6 +664,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "filbert-mcp"
+version = "0.1.0"
+dependencies = [
+ "filbert-core",
+ "jiff",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"

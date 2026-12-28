@@ -23,16 +23,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
-      - name: Verify filbert-daemon remains network-free, TLS-free, and keyring-free
+      - name: Verify filbert-daemon and filbert-mcp remain network-free, TLS-free, and keyring-free
         run: |
-          TREE=$(cargo tree -p filbert-daemon)
-          for banned in ureq rustls keyring openssl native-tls dbus-secret-service; do
-            if echo "$TREE" | grep -q "$banned"; then
-              echo "ERROR: filbert-daemon unexpectedly depends on $banned!"
-              exit 1
-            fi
+          for pkg in filbert-daemon filbert-mcp; do
+            TREE=$(cargo tree -p "$pkg")
+            for banned in ureq rustls keyring openssl native-tls dbus-secret-service tokio; do
+              if echo "$TREE" | grep -q "$banned"; then
+                echo "ERROR: $pkg unexpectedly depends on $banned!"
+                exit 1
+              fi
+            done
           done
-          echo "OK: filbert-daemon dependency tree is strictly offline."
+          echo "OK: filbert-daemon and filbert-mcp dependency trees are strictly offline."
 
   supply-chain:
     runs-on: ubuntu-24.04

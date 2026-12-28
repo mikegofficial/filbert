@@ -1,0 +1,20 @@
+[package]
+name = "filbert-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Optional privacy-first stdio MCP server for Filbert (redacted folder summaries + disabled-by-default rule staging)"
+
+[[bin]]
+name = "filbert-mcp"
+path = "src/main.rs"
+
+[dependencies]
+filbert-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+jiff.workspace = true
+tempfile.workspace = true
