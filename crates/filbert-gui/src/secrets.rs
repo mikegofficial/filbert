@@ -67,6 +67,74 @@ pub fn keyring_account_name(provider: AiProviderKind) -> Option<&'static str> {
     }
 }
 
+fn secret_service_attrs(account: &str) -> HashMap<&'static str, &str> {
+    let mut attrs = HashMap::with_capacity(3);
+    attrs.insert("service", KEYRING_SERVICE);
+    attrs.insert("username", account);
+    attrs.insert("target", "default");
+    attrs
+}
+
+fn secret_service_get(account: &str) -> Option<String> {
+    let ss =
+        dbus_secret_service::SecretService::connect(dbus_secret_service::EncryptionType::Dh).ok()?;
+    let mut search = HashMap::with_capacity(2);
+    search.insert("service", KEYRING_SERVICE);
+    search.insert("username", account);
+    let results = ss.search_items(search).ok()?;
+    let item = results
+        .unlocked
+        .into_iter()
+        .chain(results.locked)
+        .next()?;
+    if item.is_locked().unwrap_or(false) {
+        let _ = item.unlock();
+    }
+    let bytes = Zeroizing::new(item.get_secret().ok()?);
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn secret_service_set(account: &str, secret: &str) -> Result<(), String> {
+    let ss =
+        dbus_secret_service::SecretService::connect(dbus_secret_service::EncryptionType::Dh)
+            .map_err(|e| e.to_string())?;
+    let collection = ss.get_default_collection().map_err(|e| e.to_string())?;
+    collection.ensure_unlocked().map_err(|e| e.to_string())?;
+    let label = format!("Filbert API Key ({account})");
+    collection
+        .create_item(
+            &label,
+            secret_service_attrs(account),
+            secret.as_bytes(),
+            true,
+            "text/plain",
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn secret_service_delete(account: &str) {
+    let Ok(ss) =
+        dbus_secret_service::SecretService::connect(dbus_secret_service::EncryptionType::Dh)
+    else {
+        return;
+    };
+    let mut search = HashMap::with_capacity(2);
+    search.insert("service", KEYRING_SERVICE);
+    search.insert("username", account);
+    if let Ok(results) = ss.search_items(search) {
+        for item in results.unlocked.into_iter().chain(results.locked) {
+            let _ = item.delete();
+        }
+    }
+}
+
 /// Load a cloud provider's API key: environment variable first, then Secret Service,
 /// then explicit in-memory session fallback. Never spawns subprocesses or reads `config.json`.
 pub fn load_api_key(
@@ -83,16 +151,8 @@ pub fn load_api_key(
     }
 
     if let Some(account) = keyring_account_name(provider) {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
-            if let Ok(pw) = entry.get_password() {
-                let trimmed = pw.trim().to_string();
-                if !trimmed.is_empty() {
-                    return (
-                        Some(SecretKey::new(trimmed)),
-                        KeyStorageBackend::SecretService,
-                    );
-                }
-            }
+        if let Some(pw) = secret_service_get(account) {
+            return (Some(SecretKey::new(pw)), KeyStorageBackend::SecretService);
         }
     }
 
@@ -125,7 +185,7 @@ pub fn save_api_key(
         return Err("Local providers do not use API keys.".into());
     };
 
-    match keyring::Entry::new(KEYRING_SERVICE, account).and_then(|e| e.set_password(trimmed)) {
+    match secret_service_set(account, trimmed) {
         Ok(()) => {
             session_keys.remove(&provider);
             Ok(KeyStorageBackend::SecretService)
@@ -144,9 +204,7 @@ pub fn clear_api_key(
     session_keys: &mut HashMap<AiProviderKind, Zeroizing<String>>,
 ) {
     if let Some(account) = keyring_account_name(provider) {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, account) {
-            let _ = entry.delete_credential();
-        }
+        secret_service_delete(account);
     }
     session_keys.remove(&provider);
 }
