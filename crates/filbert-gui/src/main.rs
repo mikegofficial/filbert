@@ -1,16 +1,16 @@
 pub use filbert_ai_worker::ai_client;
 pub use filbert_ai_worker::secrets;
 
-mod ai_dialog;
 mod app;
-mod rule_editor;
-mod sentence_editor;
+mod icons;
+mod inspector;
 mod state;
+mod theme;
+mod views;
+mod widgets;
 
 use filbert_core::ipc::{send_request, IpcRequest, IpcResponse};
 use filbert_core::StorePaths;
-use libadwaita as adw;
-use libadwaita::prelude::*;
 use std::path::PathBuf;
 
 pub const APP_ID: &str = "io.github.mikegofficial.Filbert";
@@ -28,32 +28,24 @@ fn main() {
         }
     }
 
-    let application = adw::Application::builder().application_id(APP_ID).build();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
+            .with_title("Filbert")
+            .with_icon(icons::filbert_window_icon())
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
 
-    application.connect_startup(|_| {
-        load_css();
-    });
-
-    let initial_example_cell = std::cell::RefCell::new(initial_example);
-    application.connect_activate(move |app| {
-        let ex = initial_example_cell.borrow_mut().take();
-        app::build_main_window(app, ex);
-    });
-
-    // Pass only argv[0] so GTK doesn't reject our custom CLI flags if any slipped through.
-    let gtk_args = vec![args[0].clone()];
-    application.run_with_args(&gtk_args);
-}
-
-fn load_css() {
-    let provider = gtk4::CssProvider::new();
-    provider.load_from_string(include_str!("../../../data/style.css"));
-    if let Some(display) = gtk4::gdk::Display::default() {
-        gtk4::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+    if let Err(err) = eframe::run_native(
+        "Filbert",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::FilbertApp::new(cc, initial_example)))),
+    ) {
+        eprintln!("filbert: failed to launch GUI: {err}");
+        std::process::exit(1);
     }
 }
 
@@ -68,7 +60,7 @@ fn handle_cli(args: &[String]) -> bool {
             println!(
                 "Filbert — Automated file organizer for Linux\n\n\
                 Usage:\n  \
-                  filbert                 Launch the GTK4 desktop UI\n  \
+                  filbert                 Launch the native desktop UI\n  \
                   filbert --example FILE  Open Filbert with an example file fingerprinted into a draft\n  \
                   filbert --status        Show background daemon status\n  \
                   filbert --pause         Pause background rule execution\n  \
@@ -111,7 +103,7 @@ fn handle_cli(args: &[String]) -> bool {
             true
         }
         "--run-now" => {
-            let ctrl = state::AppController::new();
+            let mut ctrl = state::AppController::new();
             let reps = ctrl.run_now(None);
             for r in reps {
                 println!(
@@ -122,15 +114,14 @@ fn handle_cli(args: &[String]) -> bool {
             true
         }
         "--preview" => {
-            let ctrl = state::AppController::new();
+            let mut ctrl = state::AppController::new();
             let target = args.get(1).map(PathBuf::from);
-            let cfg = ctrl.config.borrow().clone();
-            let folder_id = cfg
+            let folder_id = ctrl
+                .config
                 .folders
                 .iter()
                 .find(|f| target.as_ref().map(|t| &f.path == t).unwrap_or(true))
                 .map(|f| f.id.clone());
-            drop(cfg);
             if let Some(id) = folder_id {
                 if let Some(prev) = ctrl.preview_folder(&id) {
                     println!(

@@ -12,10 +12,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - name: Install GTK4, Libadwaita, and DBus dev libraries
+      - name: Install Linux Wayland, XKB, OpenGL, and DBus dev libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev cmake pkg-config
+          sudo apt-get install -y libdbus-1-dev libxkbcommon-dev libwayland-dev libgl-dev cmake pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -23,18 +23,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
-      - name: Verify filbert-daemon and filbert-mcp remain network-free, TLS-free, and keyring-free
+      - name: Verify filbert-daemon and filbert-mcp remain network-free, TLS-free, keyring-free, and GUI-free
         run: |
           for pkg in filbert-daemon filbert-mcp; do
             TREE=$(cargo tree -p "$pkg")
-            for banned in ureq rustls keyring openssl native-tls dbus-secret-service tokio; do
+            for banned in ureq rustls keyring openssl native-tls dbus-secret-service tokio egui eframe winit; do
               if echo "$TREE" | grep -q "$banned"; then
                 echo "ERROR: $pkg unexpectedly depends on $banned!"
                 exit 1
               fi
             done
           done
-          echo "OK: filbert-daemon and filbert-mcp dependency trees are strictly offline."
+          echo "OK: filbert-daemon and filbert-mcp dependency trees are strictly offline and headless."
 
   supply-chain:
     runs-on: ubuntu-24.04

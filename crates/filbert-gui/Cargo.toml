@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Native Fedora/Linux (Wayland/GTK4/Libadwaita) desktop UI and CLI client for Filbert"
+description = "Native Rust + egui desktop UI and CLI client for Filbert"
 
 [[bin]]
 name = "filbert"
@@ -14,8 +14,9 @@ path = "src/main.rs"
 [dependencies]
 filbert-core.workspace = true
 filbert-ai-worker.workspace = true
-gtk4.workspace = true
-libadwaita.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true

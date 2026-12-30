@@ -1,7 +1,7 @@
 Name:           filbert
 Version:        0.1.0
 Release:        1%{?dist}
-Summary:        Fast native Fedora/Linux (Wayland/GTK4) automated file organizer inspired by Hazel
+Summary:        Fast native Fedora/Linux (Wayland/egui) automated file organizer inspired by Hazel
 
 License:        MIT
 URL:            https://github.com/mikegofficial/filbert
@@ -13,22 +13,25 @@ BuildRequires:  gcc
 BuildRequires:  cmake
 BuildRequires:  pkg-config
 BuildRequires:  dbus-devel
-BuildRequires:  gtk4-devel >= 4.12
-BuildRequires:  libadwaita-devel >= 1.5
+BuildRequires:  libxkbcommon-devel
+BuildRequires:  wayland-devel
+BuildRequires:  mesa-libGL-devel
 BuildRequires:  systemd-rpm-macros
 
-Requires:       gtk4 >= 4.12
-Requires:       libadwaita >= 1.5
+Requires:       libxkbcommon
+Requires:       mesa-libGL
 Recommends:     libnotify
 Recommends:     poppler-utils
 Suggests:       tesseract
 
 %description
-Filbert is a native Wayland/GTK4 Linux automated file organizer inspired by
+Filbert is a native Wayland/X11 Linux automated file organizer inspired by
 Noodlesoft Hazel for macOS. It pairs a lightweight headless inotify watcher
-daemon (filbert-daemon) with a GTK4/Libadwaita rule editor supporting nested
-All/Any/None conditions, pattern capture tokens, live dry-run preview, full
-Undo/Revert activity history, XDG Trash auto-cleanup, and Linux App Sweep.
+daemon (filbert-daemon) with a bespoke Rust + egui desktop studio supporting
+goal-first multi-folder automations, Drop-an-Example local fingerprinting,
+live file match previews, nested All/Any/None conditions, pattern capture
+tokens, full Undo/Revert activity history, XDG Trash auto-cleanup, and Linux
+App Sweep.
 
 %prep
 %autosetup

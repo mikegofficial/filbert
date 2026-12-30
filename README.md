@@ -1,57 +1,61 @@
 # Filbert
 
-A fast, bespoke native Linux (**Fedora Wayland / GTK4 / Libadwaita**) automated file organizer inspired by Noodlesoft's [Hazel](https://www.noodlesoft.com/) for macOS, designed around calm, goal-first automations.
+A fast, bespoke native Linux (**Fedora Wayland / X11 · Rust + egui**) automated file organizer inspired by Noodlesoft's [Hazel](https://www.noodlesoft.com/) for macOS, designed around calm, goal-first automations.
 
 > **Note:** Filbert is an independent open-source Linux application and is not affiliated with, sponsored by, or endorsed by Noodlesoft, LLC.
 
 ## Screenshots
 
-### Dark Mode — Goal-First Automations Canvas
+### Dark Mode — Obsidian Matte & Studio Blue
 
-![Filbert v2 Dark Mode](docs/screenshots/main.png)
+![Filbert Dark Mode](docs/screenshots/main.png)
 
-### Light Mode — Calm Utility Aesthetic
+### Light Mode — Crisp Studio Daylight
 
-![Filbert v2 Light Mode](docs/screenshots/light.png)
+![Filbert Light Mode](docs/screenshots/light.png)
 
-### Drop-an-Example Fingerprinting, Sentence Builder & Local AI
+### Drop-an-Example Fingerprinting, Multi-Folder Preview & Local-First AI
 
-| Drop an Example File → Instant Draft | Natural-Language Sentence Builder & Live Preview | Appearance & Local-First AI Preferences |
+| Drop an Example File → Instant Draft | Live Multi-Folder Preview | Local-First AI & Preferences |
 | :---: | :---: | :---: |
-| ![Drop-an-Example Inline Draft](docs/screenshots/draft-example.png) | ![Edit Automation Modal](docs/screenshots/editor.png) | ![Preferences and AI Setup](docs/screenshots/ai-preferences.png) |
+| ![Drop-an-Example Inspector Draft](docs/screenshots/draft-example.png) | ![Live Multi-Folder Preview](docs/screenshots/preview.png) | ![Preferences and AI Setup](docs/screenshots/ai-preferences.png) |
+
+| Advanced Condition Tree & Action Stack | Audited AI Privacy Explainer |
+| :---: | :---: |
+| ![Advanced Inspector](docs/screenshots/advanced.png) | ![AI Privacy Explainer](docs/screenshots/ai-explainer.png) |
 
 ## Architecture
 
 Filbert keeps background file watching fast, minimal, and strictly offline by splitting responsibilities into focused Rust binaries:
 
-- **`filbert`** — Bespoke native GTK4 desktop UI (single airy centered canvas with floating `Automations · Activity · Cleanup` switcher, Goal Composer, native drag-and-drop Example Dropzone, clickable natural-language Sentence Builder pills, and Light / Dark / System theme support). Also provides CLI helpers like `--example FILE`, `--status`, `--pause`, `--resume`, `--run-now`, and `--preview`.
-- **`filbert-daemon`** — Headless background watcher (`systemd --user` service) using Linux `inotify` + debouncing + periodic sweeps. Zero GTK, HTTP, TLS, keyring, or async runtime dependencies.
+- **`filbert`** — Bespoke native Rust + `egui` desktop UI (GPU-accelerated via `eframe` with bundled Inter 4.0 typography, thin-stroke Lucide vector icons, Obsidian Matte + Studio Blue Dark/Light themes, slim left rail, quiet typographic automation list, always-in-context `When → Scope → Then` Inspector with Live File Match, and full-window frosted drag-and-drop overlay). Also provides CLI helpers like `--example FILE`, `--status`, `--pause`, `--resume`, `--run-now`, and `--preview`.
+- **`filbert-daemon`** — Headless background watcher (`systemd --user` service) using Linux `inotify` + debouncing + periodic sweeps. Zero GUI, HTTP, TLS, keyring, or async runtime dependencies.
 - **`filbert-ai-worker`** — Isolated, short-lived helper binary spawned *only* on cache miss when an automation explicitly uses `AI Smart Match` or AI draft refinement. Defaults strictly to **local Ollama / localhost** (including page-1 PDF vision so shipping labels and receipts never leave your PC).
 - **`filbert-mcp`** — Optional, 100% offline stdio MCP server for agentic IDEs (Antigravity, Claude Desktop, Cursor, VS Code, Zed).
 
 ## Features
 
-- **Goal-First, Multi-Folder Automations** — Start with what you want tidy instead of duplicating rules per directory. Each top-level automation targets **All Watched Folders** or any subset of folders (`Downloads + Desktop`, etc.) with global drag-and-drop priority ordering. Existing v1 folder-scoped configs migrate losslessly to v2 on first load.
-- **Drop-an-Example Local Fingerprinter** — Drag 1–3 sample files onto the Goal Composer (or launch `filbert --example ~/Downloads/label.pdf`) and Filbert inspects browser origin domain (`user.xdg.origin.url`), structured PDF metadata & page geometry (including **4×6 shipping label** detection via `pdfinfo` plus a built-in pure-Rust fallback), selectable PDF text / optional `tesseract` OCR, and filename patterns to synthesize a ready-to-review inline draft with live match counts.
-- **Natural-Language Sentence Builder + Collapsible Power Mode** — Edit automations by clicking color-coded pills (`[Trash ▾] [PDFs ▾] that [PDF info: "eBay" ▾] [older than 24 hours ▾] in [Downloads + Desktop ▾] [+ Filter ▾]`), or expand **Advanced** for the full nested `All` / `Any` / `None` condition tree, Hazel-style capture tokens, and multi-step action stacks.
+- **Goal-First, Multi-Folder Automations** — Start with what you want tidy instead of duplicating rules per directory. Each top-level automation targets **All Watched Folders** or any subset of folders (`Downloads + Desktop`, etc.) with global priority ordering. Existing v1 folder-scoped configs migrate losslessly to v2 on first load.
+- **Drop-an-Example Local Fingerprinter** — Drag 1–3 sample files anywhere onto the Filbert window (or launch `filbert --example ~/Downloads/label.pdf`) and Filbert inspects browser origin domain (`user.xdg.origin.url`), structured PDF metadata & page geometry (including **4×6 shipping label** detection via `pdfinfo` plus a built-in pure-Rust fallback), selectable PDF text / optional `tesseract` OCR, and filename patterns to synthesize a ready-to-review Draft with live match verification in the right Inspector.
+- **Always-in-Context Inspector (`Inspector` · `Preview` · `Advanced`)** — Edit any automation directly without modal popups via the connected vertical `When → Scope → Then` timeline and live `Live File Match` trace, switch to **Preview** for multi-folder dry runs, or open **Advanced** for the full nested `All` / `Any` / `None` condition tree, Hazel-style capture tokens, and multi-step action stacks.
 - **Optional Local-First `AI Smart Match`** — Classify messy real-world documents (e.g., rasterized eBay/UPS/USPS shipping labels or scanned receipts) with plain-English descriptions.
   - Runs **locally on Ollama by default** (supports page-1 PDF vision via `pdftoppm` when installed) and caches verdicts by **file SHA-256** so each file is classified at most once.
-  - `filbert-daemon` and `filbert-mcp` have **zero** HTTP, TLS, keyring, or `tokio` dependencies — enforced automatically in CI.
-  - Cloud APIs (Google Gemini / Anthropic Claude) require **explicit per-automation opt-in**, scrub PII (emails, tracking numbers, street addresses, amounts, `/home/<user>` paths), **never attach raw images**, and store keys in **FreeDesktop Secret Service** (GNOME Keyring / Fedora `oo7-daemon` / KeePassXC) rather than `config.json`.
+  - `filbert-daemon` and `filbert-mcp` have **zero** GUI, HTTP, TLS, keyring, or `tokio` dependencies — enforced automatically in CI.
+  - Cloud APIs (Google Gemini / Anthropic Claude) require **explicit per-automation opt-in**, scrub PII (emails, tracking numbers, street addresses, amounts, `/home/<user>` paths), **never attach raw images**, show a mandatory literal JSON Payload Preview before sending, and store keys in **FreeDesktop Secret Service** (GNOME Keyring / Fedora `oo7-daemon` / KeePassXC) rather than `config.json`.
   - AI-generated and dropped-example drafts always start disabled until you explicitly review and click **Enable Automation**.
 - **Rich Conditions, Pattern Tokens & Actions** — Match on Name, Extension, Full Name, Kind, Size, Dates, XDG Tags, Comment, Source URL, PDF Info (`Title`, `Creator`, `Producer`, `4×6` label size), Text/PDF Contents, `AI Smart Match`, Hidden/Locked/Folder state, Subfile Count, or Shell Script exit code. Actions include Move, Copy, Rename, Sort into Subfolder, Move to Trash (Freedesktop XDG Trash spec), Tags, Comment, Archive/Unarchive (`.zip` / `.tar.gz`), Lock/Unlock, Shell Script, Open With, Notify, Pause, Descend, Continue Matching, and Ignore — with SHA-256 identical-duplicate detection.
-- **Live Multi-Folder Preview & Full Undo** — Test any automation live across all scoped folders with per-condition `✓`/`✗` traces and live `✦ Test AI`, and revert any move, rename, copy, archive, extraction, trash, tag, comment, or permission change with one-click **Undo** in Activity.
+- **Live Multi-Folder Preview & Full Undo** — Test any automation live across all scoped folders with per-condition `✓`/`✗` traces and live **Test AI**, and revert any move, rename, copy, archive, extraction, trash, tag, comment, or permission change with one-click **Undo** in Activity.
 - **XDG Trash Auto-Cleanup & Linux App Sweep** — Enforce Trash max age / max size with dry-run preview, and scan uninstalled Flatpaks, RPMs, and AppImages for orphaned config/cache folders (reviewable, never auto-deleted).
 
-## Quick Install on Fedora (Wayland)
+## Quick Install on Fedora (Wayland / X11)
 
 ### 1. Install dependencies
 
 ```bash
-sudo dnf install gtk4-devel libadwaita-devel dbus-devel cmake cargo rust gcc pkg-config libnotify poppler-utils
+sudo dnf install dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel cmake cargo rust gcc pkg-config libnotify poppler-utils
 ```
 
-*(Note: `dbus-devel` enables FreeDesktop Secret Service key storage for optional cloud AI, `libnotify` enables desktop notifications, `poppler-utils` enables full PDF text/page-1 rendering, and optional `tesseract` enables local OCR fallback for image-only PDFs.)*
+*(Note: No GTK4 or Libadwaita development headers are required. `dbus-devel` enables FreeDesktop Secret Service key storage for optional cloud AI, `libnotify` enables desktop notifications, `poppler-utils` enables full PDF text/page-1 rendering, and optional `tesseract` enables local OCR fallback for image-only PDFs.)*
 
 ### 2. Clone, build & install
 
@@ -62,7 +66,7 @@ cd filbert
 ```
 
 This builds the optimized release workspace and installs:
-- `~/.local/bin/filbert` (desktop GUI & CLI)
+- `~/.local/bin/filbert` (native desktop GUI & CLI)
 - `~/.local/bin/filbert-daemon` (headless offline watcher daemon)
 - `~/.local/bin/filbert-ai-worker` (isolated AI helper binary)
 - `~/.local/bin/filbert-mcp` (offline stdio MCP server)
@@ -86,8 +90,8 @@ cargo run -p filbert-gui
 
 | Command | Action |
 |---|---|
-| `filbert` | Launch the GTK4 desktop UI |
-| `filbert --example FILE` | Launch Filbert with an example file fingerprinted into an inline draft |
+| `filbert` | Launch the native desktop UI |
+| `filbert --example FILE` | Launch Filbert with an example file fingerprinted into a reviewable Draft |
 | `filbert --status` | Show live daemon status |
 | `filbert --pause` / `--resume` | Pause or resume background watching |
 | `filbert --run-now` | Trigger an immediate sweep of all watched folders |
@@ -98,10 +102,12 @@ cargo run -p filbert-gui
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+N` | New automation |
+| `/` | Focus the top command bar (filter or describe a new automation) |
+| `Ctrl+N` | New blank automation |
 | `Ctrl+O` | Watch another folder |
 | `Ctrl+R` | Run active automations now |
 | `Ctrl+,` | Open Preferences & AI Setup |
+| `Esc` | Close modal or return to Automations |
 
 ## Pattern Token Quick Reference
 
@@ -111,7 +117,7 @@ cargo run -p filbert-gui
 
 ## Optional MCP Server (`filbert-mcp`)
 
-Prefer using your own agentic IDE or MCP client (Antigravity, Claude Desktop, Cursor, VS Code, Zed)? Filbert ships an optional, offline stdio MCP server binary (`~/.local/bin/filbert-mcp`) with zero network, TLS, keyring, or async runtime dependencies:
+Prefer using your own agentic IDE or MCP client (Antigravity, Claude Desktop, Cursor, VS Code, Zed)? Filbert ships an optional, offline stdio MCP server binary (`~/.local/bin/filbert-mcp`) with zero GUI, network, TLS, keyring, or async runtime dependencies:
 
 ```json
 {

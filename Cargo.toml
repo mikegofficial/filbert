@@ -30,8 +30,9 @@ tar = "0.4"
 notify = "6.1"
 libc = "0.2"
 tempfile = "3.14"
-gtk4 = { version = "0.9", features = ["v4_12"] }
-libadwaita = { version = "0.7", features = ["v1_5"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+egui = "0.38.1"
+rfd = "0.18"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 dbus-secret-service = { version = "4.2", default-features = false, features = ["crypto-rust"] }
 zeroize = "1.8"

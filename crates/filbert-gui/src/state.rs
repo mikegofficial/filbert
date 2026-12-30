@@ -1,3 +1,5 @@
+//! Pure-Rust application controller for `filbert-gui` (zero GTK dependencies).
+
 use filbert_core::appsweep::{
     scan_app_leftovers, trash_leftovers, AppSweepCleanReport, AppSweepScanResult,
 };
@@ -8,11 +10,11 @@ use filbert_core::engine::{
 use filbert_core::ipc::{send_request, DaemonStatus, IpcRequest, IpcResponse};
 use filbert_core::metadata::FileMetadata;
 use filbert_core::store::{ActivityEntry, ActivityStatus, AppState, StorePaths};
-use filbert_core::trash::{empty_trash, scan_trash, sweep_trash, TrashPaths, TrashReport, TrashStats};
+use filbert_core::trash::{
+    empty_trash, scan_trash, sweep_trash, TrashPaths, TrashReport, TrashStats,
+};
 use filbert_core::undo::{apply_undo, UndoReport};
-use filbert_core::{AiProviderKind, Config, Rule, ThemePreference};
-use libadwaita as adw;
-use std::cell::{Cell, RefCell};
+use filbert_core::{AiProviderKind, Config, Rule};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,15 +24,15 @@ use zeroize::Zeroizing;
 pub struct AppController {
     pub paths: StorePaths,
     pub trash: TrashPaths,
-    pub config: RefCell<Config>,
-    pub state: RefCell<AppState>,
+    pub config: Config,
+    pub state: AppState,
     /// Explicit session-only in-memory fallback for API keys if Secret Service is unavailable.
     /// Zeroized on drop; never serialized to disk.
-    pub session_keys: RefCell<HashMap<AiProviderKind, Zeroizing<String>>>,
+    pub session_keys: HashMap<AiProviderKind, Zeroizing<String>>,
     /// Number of cloud AI calls sent in this GUI session (soft cap at 30 with confirm).
-    pub cloud_requests_session: Cell<u32>,
+    pub cloud_requests_session: u32,
     /// Timestamp of the last cloud AI send (enforces 3-second cooldown against double-clicks).
-    pub last_cloud_send: RefCell<Option<Instant>>,
+    pub last_cloud_send: Option<Instant>,
 }
 
 impl AppController {
@@ -48,40 +50,27 @@ impl AppController {
         Self {
             paths,
             trash: TrashPaths::default_xdg(),
-            config: RefCell::new(config),
-            state: RefCell::new(state),
-            session_keys: RefCell::new(HashMap::new()),
-            cloud_requests_session: Cell::new(0),
-            last_cloud_send: RefCell::new(None),
-        }
-    }
-
-    pub fn apply_theme(&self) {
-        let pref = self.config.borrow().settings.theme;
-        let sm = adw::StyleManager::default();
-        match pref {
-            ThemePreference::System => sm.set_color_scheme(adw::ColorScheme::Default),
-            ThemePreference::Light => sm.set_color_scheme(adw::ColorScheme::ForceLight),
-            ThemePreference::Dark => sm.set_color_scheme(adw::ColorScheme::ForceDark),
+            config,
+            state,
+            session_keys: HashMap::new(),
+            cloud_requests_session: 0,
+            last_cloud_send: None,
         }
     }
 
     pub fn save_config(&self) {
-        let cfg = self.config.borrow();
-        if let Err(e) = self.paths.save_config(&cfg) {
+        if let Err(e) = self.paths.save_config(&self.config) {
             eprintln!("filbert: failed to save config: {e}");
         }
-        drop(cfg);
         let _ = send_request(&self.paths.socket_path, &IpcRequest::ReloadConfig);
     }
 
-    pub fn reload_state(&self) {
-        *self.state.borrow_mut() = self.paths.load_state();
+    pub fn reload_state(&mut self) {
+        self.state = self.paths.load_state();
     }
 
     pub fn save_state(&self) {
-        let st = self.state.borrow();
-        if let Err(e) = self.paths.save_state(&st) {
+        if let Err(e) = self.paths.save_state(&self.state) {
             eprintln!("filbert: failed to save state: {e}");
         }
     }
@@ -93,8 +82,8 @@ impl AppController {
         }
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        self.config.borrow_mut().settings.paused = paused;
+    pub fn set_paused(&mut self, paused: bool) {
+        self.config.settings.paused = paused;
         self.save_config();
         let _ = send_request(&self.paths.socket_path, &IpcRequest::SetPaused { paused });
     }
@@ -145,7 +134,7 @@ impl AppController {
         }
     }
 
-    pub fn run_now(&self, folder_id: Option<&str>) -> Vec<FolderRunReport> {
+    pub fn run_now(&mut self, folder_id: Option<&str>) -> Vec<FolderRunReport> {
         if let Ok(IpcResponse::RunReports(reps)) = send_request(
             &self.paths.socket_path,
             &IpcRequest::RunNow {
@@ -156,8 +145,7 @@ impl AppController {
             return reps;
         }
         self.reload_state();
-        let cfg = self.config.borrow().clone();
-        let mut st = self.state.borrow_mut();
+        let cfg = self.config.clone();
         let mut reports = Vec::new();
         for folder in &cfg.folders {
             if let Some(id) = folder_id {
@@ -168,15 +156,14 @@ impl AppController {
                 continue;
             }
             if folder.path.is_dir() {
-                reports.push(run_folder(folder, &cfg, &mut st, &self.trash));
+                reports.push(run_folder(folder, &cfg, &mut self.state, &self.trash));
             }
         }
-        drop(st);
         self.save_state();
         reports
     }
 
-    pub fn run_rule(&self, rule_id: &str) -> Vec<FolderRunReport> {
+    pub fn run_rule(&mut self, rule_id: &str) -> Vec<FolderRunReport> {
         if let Ok(IpcResponse::RunReports(reps)) = send_request(
             &self.paths.socket_path,
             &IpcRequest::RunRule {
@@ -187,62 +174,71 @@ impl AppController {
             return reps;
         }
         self.reload_state();
-        let cfg = self.config.borrow().clone();
+        let cfg = self.config.clone();
         let Some(rule) = cfg.automations.iter().find(|r| r.id == rule_id).cloned() else {
             return Vec::new();
         };
-        let mut st = self.state.borrow_mut();
-        let reports = run_single_rule(&rule, &cfg, &mut st, &self.trash);
-        drop(st);
+        let reports = run_single_rule(&rule, &cfg, &mut self.state, &self.trash);
         self.save_state();
         reports
     }
 
     pub fn preview_rule_scope(&self, rule: &Rule) -> RuleScopePreview {
-        let cfg = self.config.borrow();
-        let st = self.state.borrow();
-        preview_rule_across_scope(rule, &cfg, &st, 100)
+        preview_rule_across_scope(rule, &self.config, &self.state, 100)
     }
 
-    #[allow(dead_code)]
-    pub fn preview_folder(&self, folder_id: &str) -> Option<FolderPreview> {
+    pub fn preview_folder(&mut self, folder_id: &str) -> Option<FolderPreview> {
         self.reload_state();
-        let cfg = self.config.borrow();
-        let st = self.state.borrow();
-        let folder = cfg.folders.iter().find(|f| f.id == folder_id)?;
-        Some(preview_folder(folder, &cfg, &st))
+        let folder = self.config.folders.iter().find(|f| f.id == folder_id)?;
+        Some(preview_folder(folder, &self.config, &self.state))
     }
 
-    /// Evaluate a single rule on `file_path` with live AI worker execution enabled,
-    /// persisting any newly computed AI Smart Match verdict to `state.json`.
-    pub fn test_rule_live_with_ai(&self, rule: &Rule, file_path: &Path) -> Option<EvaluationResult> {
+    /// Deterministic local evaluation (never spawns AI worker or shell scripts) for instant preview.
+    pub fn evaluate_rule_fast(&self, rule: &Rule, file_path: &Path) -> Option<EvaluationResult> {
         let meta = FileMetadata::from_path(file_path).ok()?;
-        let ai_settings = self.config.borrow().ai.clone();
-        let mut st = self.state.borrow_mut();
-        let last_matched = st.last_matched_for(file_path);
+        let last_matched = self.state.last_matched_for(file_path);
         let mut text_cache = None;
-        let eval = {
-            let mut ai_ctx = AiEvalContext {
-                ai_settings: &ai_settings,
-                state: &mut st,
-                allow_cloud: rule.ai_smart_match_allow_cloud,
-                spawn_worker: true,
-            };
-            evaluate_rule_with_ai(
-                rule,
-                &meta,
-                last_matched,
-                &mut text_cache,
-                false,
-                Some(&mut ai_ctx),
-            )
+        let mut state_clone = self.state.clone();
+        let mut ai_ctx = AiEvalContext {
+            ai_settings: &self.config.ai,
+            state: &mut state_clone,
+            allow_cloud: rule.ai_smart_match_allow_cloud,
+            spawn_worker: false,
         };
-        drop(st);
+        Some(evaluate_rule_with_ai(
+            rule,
+            &meta,
+            last_matched,
+            &mut text_cache,
+            false,
+            Some(&mut ai_ctx),
+        ))
+    }
+
+    /// Live evaluation with AI worker spawning enabled (called asynchronously on user click).
+    pub fn evaluate_rule_live_ai(&mut self, rule: &Rule, file_path: &Path) -> Option<EvaluationResult> {
+        let meta = FileMetadata::from_path(file_path).ok()?;
+        let last_matched = self.state.last_matched_for(file_path);
+        let mut text_cache = None;
+        let mut ai_ctx = AiEvalContext {
+            ai_settings: &self.config.ai,
+            state: &mut self.state,
+            allow_cloud: rule.ai_smart_match_allow_cloud,
+            spawn_worker: true,
+        };
+        let eval = evaluate_rule_with_ai(
+            rule,
+            &meta,
+            last_matched,
+            &mut text_cache,
+            false,
+            Some(&mut ai_ctx),
+        );
         self.save_state();
         Some(eval)
     }
 
-    pub fn get_activity(&self, limit: usize) -> Vec<ActivityEntry> {
+    pub fn get_activity(&mut self, limit: usize) -> Vec<ActivityEntry> {
         if let Ok(IpcResponse::Activity(list)) = send_request(
             &self.paths.socket_path,
             &IpcRequest::GetActivity { limit },
@@ -250,16 +246,10 @@ impl AppController {
             return list;
         }
         self.reload_state();
-        self.state
-            .borrow()
-            .activity
-            .iter()
-            .take(limit)
-            .cloned()
-            .collect()
+        self.state.activity.iter().take(limit).cloned().collect()
     }
 
-    pub fn undo_entry(&self, entry_id: &str) -> Result<UndoReport, String> {
+    pub fn undo_entry(&mut self, entry_id: &str) -> Result<UndoReport, String> {
         if let Ok(resp) = send_request(
             &self.paths.socket_path,
             &IpcRequest::UndoEntry {
@@ -274,19 +264,18 @@ impl AppController {
             };
         }
         self.reload_state();
-        let mut st = self.state.borrow_mut();
-        let pos = st
+        let pos = self
+            .state
             .activity
             .iter()
             .position(|e| e.id == entry_id)
             .ok_or_else(|| "Activity entry not found".to_string())?;
-        if !st.activity[pos].can_undo() {
+        if !self.state.activity[pos].can_undo() {
             return Err("This entry cannot be undone.".into());
         }
-        let recs = st.activity[pos].undo_records.clone();
+        let recs = self.state.activity[pos].undo_records.clone();
         let rep = apply_undo(&recs);
-        st.activity[pos].status = ActivityStatus::Undone;
-        drop(st);
+        self.state.activity[pos].status = ActivityStatus::Undone;
         self.save_state();
         Ok(rep)
     }
@@ -295,11 +284,11 @@ impl AppController {
         scan_trash(&self.trash)
     }
 
-    pub fn run_trash_sweep(&self, dry_run: bool) -> TrashReport {
-        let cfg = self.config.borrow().trash.clone();
+    pub fn run_trash_sweep(&mut self, dry_run: bool) -> TrashReport {
+        let cfg = self.config.trash.clone();
         let rep = sweep_trash(&self.trash, &cfg, dry_run);
         if !dry_run {
-            self.config.borrow_mut().trash.last_sweep_at = Some(jiff::Timestamp::now());
+            self.config.trash.last_sweep_at = Some(jiff::Timestamp::now());
             self.save_config();
         }
         rep
@@ -309,12 +298,12 @@ impl AppController {
         empty_trash(&self.trash)
     }
 
-    pub fn scan_app_sweep(&self) -> AppSweepScanResult {
+    pub fn scan_app_sweep(&mut self) -> AppSweepScanResult {
         self.reload_state();
-        let cfg = self.config.borrow().app_sweep.clone();
-        let prev = self.state.borrow().app_sweep.clone();
+        let cfg = self.config.app_sweep.clone();
+        let prev = self.state.app_sweep.clone();
         let res = scan_app_leftovers(&cfg, &prev);
-        self.state.borrow_mut().app_sweep = res.updated_snapshot.clone();
+        self.state.app_sweep = res.updated_snapshot.clone();
         self.save_state();
         res
     }
