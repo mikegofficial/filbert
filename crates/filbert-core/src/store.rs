@@ -56,7 +56,9 @@ impl StorePaths {
     }
 
     pub fn load_config(&self) -> Config {
-        load_json_with_corrupt_backup(&self.config_file, "config")
+        let mut cfg: Config = load_json_with_corrupt_backup(&self.config_file, "config");
+        cfg.migrate_v1_to_v2();
+        cfg
     }
 
     pub fn save_config(&self, config: &Config) -> std::io::Result<()> {
@@ -194,6 +196,17 @@ pub struct RemovedAppRecord {
     pub removed_at: Timestamp,
 }
 
+/// Cached runtime AI Smart Match verdict keyed by `(file_sha256, prompt_hash, provider_mode)`
+/// so each file is classified at most once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiClassificationEntry {
+    pub matched: bool,
+    pub confidence: f32,
+    pub reason: String,
+    pub provider_label: String,
+    pub classified_at: Timestamp,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -204,6 +217,9 @@ pub struct AppState {
     pub rule_match_counts: HashMap<String, u64>,
     /// Last time a given file path matched a given rule (for `DateLastMatched` condition).
     pub file_last_matched: HashMap<String, Timestamp>,
+    /// Persistent SHA-256 cache for `ConditionTarget::AiSmartMatch`.
+    #[serde(default)]
+    pub ai_classification_cache: HashMap<String, AiClassificationEntry>,
     pub app_sweep: AppSweepSnapshot,
 }
 
@@ -251,5 +267,25 @@ impl AppState {
         self.file_last_matched
             .get(&file_path.to_string_lossy().to_string())
             .copied()
+    }
+
+    pub fn lookup_ai_cache(&self, key: &str) -> Option<&AiClassificationEntry> {
+        self.ai_classification_cache.get(key)
+    }
+
+    pub fn store_ai_cache(&mut self, key: String, entry: AiClassificationEntry) {
+        self.ai_classification_cache.insert(key, entry);
+        if self.ai_classification_cache.len() > 5_000 {
+            let mut items: Vec<_> = self
+                .ai_classification_cache
+                .iter()
+                .map(|(k, v)| (k.clone(), v.classified_at))
+                .collect();
+            items.sort_by_key(|(_, dt)| *dt);
+            let drop_count = items.len() - 2_500;
+            for (k, _) in items.into_iter().take(drop_count) {
+                self.ai_classification_cache.remove(&k);
+            }
+        }
     }
 }

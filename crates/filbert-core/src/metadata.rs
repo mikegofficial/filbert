@@ -381,22 +381,437 @@ pub fn run_command_with_timeout(
     }
 }
 
-fn extract_pdf_metadata(path: &Path) -> Option<String> {
-    let mut cmd = std::process::Command::new("pdfinfo");
-    cmd.arg(path);
-    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(5), 32 * 1024).ok()?;
-    if !output.status.success() {
-        return None;
+/// Spawn `cmd` in its own process group, pipe `stdin_bytes` then close stdin, capture stdout
+/// up to `max_stdout_bytes`, and hard-kill the entire process group if `timeout` elapses.
+pub fn run_command_with_stdin_timeout(
+    mut cmd: std::process::Command,
+    stdin_bytes: &[u8],
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+) -> std::io::Result<TimedCommandOutput> {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let pgid = child.id() as libc::pid_t;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let payload = stdin_bytes.to_vec();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(mut p) = stdin_pipe {
+            let _ = p.write_all(&payload);
+            let _ = p.flush();
+        }
+    });
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stdout_pipe {
+            let _ = p.take(max_stdout_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = stderr_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let _ = in_handle.join();
+                let stdout = out_handle.join().unwrap_or_default();
+                let stderr = err_handle.join().unwrap_or_default();
+                return Ok(TimedCommandOutput {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            None if Instant::now() >= deadline => {
+                if pgid > 0 {
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = in_handle.join();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Command timed out after {}s", timeout.as_secs().max(1)),
+                ));
+            }
+            None => {
+                let step = if start.elapsed() < Duration::from_millis(50) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(25)
+                };
+                std::thread::sleep(step);
+            }
+        }
     }
-    let mut kept = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        for key in ["Title:", "Subject:", "Keywords:", "Author:", "Creator:", "Producer:"] {
-            if let Some(rest) = line.strip_prefix(key) {
-                let val = rest.trim();
-                if !val.is_empty() {
-                    kept.push(val.to_string());
+}
+
+/// Structured PDF document information extracted via `pdfinfo` (poppler-utils).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PdfInfo {
+    pub title: String,
+    pub subject: String,
+    pub author: String,
+    pub creator: String,
+    pub producer: String,
+    pub keywords: String,
+    pub pages: Option<u32>,
+    pub page_width_pts: Option<f32>,
+    pub page_height_pts: Option<f32>,
+}
+
+impl PdfInfo {
+    pub fn read_from_path(path: &Path) -> Option<Self> {
+        let mut cmd = std::process::Command::new("pdfinfo");
+        cmd.arg(path);
+        if let Ok(output) =
+            run_command_with_timeout(cmd, std::time::Duration::from_secs(5), 32 * 1024)
+        {
+            if output.status.success() {
+                let parsed = Self::parse_pdfinfo_output(&String::from_utf8_lossy(&output.stdout));
+                if !parsed.is_empty() {
+                    return Some(parsed);
                 }
             }
+        }
+        Self::parse_raw_pdf_fallback(path)
+    }
+
+    /// Lightweight pure-Rust fallback scanner for `/MediaBox`, `/Title`, `/Creator`,
+    /// `/Producer`, `/Author`, and `/Subject` when `poppler-utils` (`pdfinfo`) is not installed.
+    pub fn parse_raw_pdf_fallback(path: &Path) -> Option<Self> {
+        use std::io::Seek;
+        let mut f = fs::File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        if len < 16 {
+            return None;
+        }
+        let mut buf = Vec::new();
+        if len <= 128 * 1024 {
+            let _ = f.read_to_end(&mut buf);
+        } else {
+            let mut head = vec![0u8; 64 * 1024];
+            let n = f.read(&mut head).unwrap_or(0);
+            buf.extend_from_slice(&head[..n]);
+            let _ = f.seek(std::io::SeekFrom::End(-(64 * 1024)));
+            let mut tail = vec![0u8; 64 * 1024];
+            let m = f.read(&mut tail).unwrap_or(0);
+            buf.extend_from_slice(&tail[..m]);
+        }
+        if !buf.starts_with(b"%PDF-") {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let mut info = Self::default();
+        if let Some(v) = extract_pdf_paren_field(&text, "/Title") {
+            info.title = v;
+        }
+        if let Some(v) = extract_pdf_paren_field(&text, "/Subject") {
+            info.subject = v;
+        }
+        if let Some(v) = extract_pdf_paren_field(&text, "/Author") {
+            info.author = v;
+        }
+        if let Some(v) = extract_pdf_paren_field(&text, "/Creator") {
+            info.creator = v;
+        }
+        if let Some(v) = extract_pdf_paren_field(&text, "/Producer") {
+            info.producer = v;
+        }
+        if let Some(pos) = text.find("/MediaBox") {
+            let rest = &text[pos + 9..];
+            if let Some(open) = rest.find('[') {
+                if let Some(close) = rest[open + 1..].find(']') {
+                    let nums: Vec<f32> = rest[open + 1..open + 1 + close]
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<f32>().ok())
+                        .collect();
+                    if nums.len() == 4 {
+                        let w = (nums[2] - nums[0]).abs();
+                        let h = (nums[3] - nums[1]).abs();
+                        if w > 10.0 && h > 10.0 {
+                            info.page_width_pts = Some(w);
+                            info.page_height_pts = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        if info.is_empty() {
+            None
+        } else {
+            Some(info)
+        }
+    }
+
+    pub fn parse_pdfinfo_output(raw: &str) -> Self {
+        let mut info = Self::default();
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("Title:") {
+                info.title = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Subject:") {
+                info.subject = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Author:") {
+                info.author = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Creator:") {
+                info.creator = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Producer:") {
+                info.producer = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Keywords:") {
+                info.keywords = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("Pages:") {
+                info.pages = rest.trim().parse::<u32>().ok();
+            } else if let Some(rest) = line.strip_prefix("Page size:") {
+                // Typical format: "288 x 432 pts" or "612 x 792 pts (letter)"
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("x") {
+                    if let (Ok(w), Ok(h)) = (tokens[0].parse::<f32>(), tokens[2].parse::<f32>()) {
+                        if w > 0.0 && h > 0.0 {
+                            info.page_width_pts = Some(w);
+                            info.page_height_pts = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        info
+    }
+
+    /// Page dimensions in inches `(width, height)` (72 PDF points per inch).
+    pub fn page_size_inches(&self) -> Option<(f32, f32)> {
+        Some((self.page_width_pts? / 72.0, self.page_height_pts? / 72.0))
+    }
+
+    /// True if page 1 matches standard thermal shipping label sizes (4×6 in, 4×6.75 in, 4×8 in)
+    /// in portrait or landscape orientation.
+    pub fn is_shipping_label_size(&self) -> bool {
+        let Some((w, h)) = self.page_size_inches() else {
+            return false;
+        };
+        let (short, long) = if w <= h { (w, h) } else { (h, w) };
+        (short - 4.0).abs() <= 0.35 && (5.7..=8.3).contains(&long)
+    }
+
+    /// Human-friendly page size description (e.g. `"4×6 in (shipping label)"`, `"8.5×11 in (Letter)"`).
+    pub fn page_size_label(&self) -> Option<String> {
+        let (w, h) = self.page_size_inches()?;
+        let (short, long) = if w <= h { (w, h) } else { (h, w) };
+        if self.is_shipping_label_size() {
+            return Some(format!("{:.1}x{:.1} in (4x6 shipping label)", short, long));
+        }
+        if (short - 8.5).abs() <= 0.25 && (long - 11.0).abs() <= 0.25 {
+            return Some("8.5x11 in (Letter)".into());
+        }
+        if (short - 8.27).abs() <= 0.25 && (long - 11.69).abs() <= 0.25 {
+            return Some("8.3x11.7 in (A4)".into());
+        }
+        Some(format!("{:.1}x{:.1} in", w, h))
+    }
+
+    /// Searchable summary string evaluated by `ConditionTarget::PdfMetadata`.
+    pub fn searchable_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.title.is_empty() {
+            parts.push(format!("Title: {}", self.title));
+        }
+        if !self.subject.is_empty() {
+            parts.push(format!("Subject: {}", self.subject));
+        }
+        if !self.author.is_empty() {
+            parts.push(format!("Author: {}", self.author));
+        }
+        if !self.creator.is_empty() {
+            parts.push(format!("Creator: {}", self.creator));
+        }
+        if !self.producer.is_empty() {
+            parts.push(format!("Producer: {}", self.producer));
+        }
+        if !self.keywords.is_empty() {
+            parts.push(format!("Keywords: {}", self.keywords));
+        }
+        if let Some(p) = self.pages {
+            parts.push(format!("Pages: {p}"));
+        }
+        if let Some(sz) = self.page_size_label() {
+            parts.push(format!("Size: {sz}"));
+        }
+        parts.join(" | ")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.title.is_empty()
+            && self.subject.is_empty()
+            && self.author.is_empty()
+            && self.creator.is_empty()
+            && self.producer.is_empty()
+            && self.keywords.is_empty()
+            && self.pages.is_none()
+            && self.page_width_pts.is_none()
+    }
+}
+
+fn extract_pdf_paren_field(haystack: &str, key: &str) -> Option<String> {
+    let idx = haystack.find(key)?;
+    let rest = haystack[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix('(')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut depth = 0u32;
+    for ch in rest.chars().take(240) {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '(' => {
+                depth += 1;
+                out.push(ch);
+            }
+            ')' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                out.push(ch);
+            }
+            '\r' | '\n' => out.push(' '),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    let clean = out.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// RAII temporary PNG file rendered from PDF page 1 (deleted automatically on drop).
+pub struct TempPngGuard {
+    pub path: PathBuf,
+}
+
+impl Drop for TempPngGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl FileMetadata {
+    /// Extract structured PDF metadata (`pdfinfo`) if this file is a PDF.
+    pub fn read_pdf_info(&self) -> Option<PdfInfo> {
+        if self.is_dir || self.kind != FileKind::Pdf {
+            return None;
+        }
+        PdfInfo::read_from_path(&self.path)
+    }
+
+    /// Render page 1 of a PDF into a temporary PNG (`pdftoppm`, 120 DPI) for local OCR or
+    /// local Ollama vision. Automatically deleted when the returned `TempPngGuard` drops.
+    pub fn render_pdf_page1_png(&self, dpi: u32) -> Result<TempPngGuard, std::io::ErrorKind> {
+        if self.is_dir || self.kind != FileKind::Pdf {
+            return Err(std::io::ErrorKind::InvalidInput);
+        }
+        let tmp_dir = std::env::temp_dir();
+        let stem = format!("filbert-p1-{}", uuid::Uuid::new_v4());
+        let prefix = tmp_dir.join(&stem);
+        let png_path = tmp_dir.join(format!("{stem}.png"));
+
+        let mut ppm = std::process::Command::new("pdftoppm");
+        ppm.args([
+            "-png",
+            "-r",
+            &dpi.clamp(72, 200).to_string(),
+            "-f",
+            "1",
+            "-l",
+            "1",
+            "-singlefile",
+        ])
+        .arg(&self.path)
+        .arg(&prefix);
+        match run_command_with_timeout(ppm, std::time::Duration::from_secs(12), 4096) {
+            Ok(out) if out.status.success() && png_path.exists() => {
+                Ok(TempPngGuard { path: png_path })
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&png_path);
+                Err(std::io::ErrorKind::Other)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&png_path);
+                Err(e.kind())
+            }
+        }
+    }
+
+    /// Compute a lowercase hex SHA-256 digest of the file (capped at 64 MiB for safety).
+    pub fn sha256_hex(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.is_dir {
+            return None;
+        }
+        let mut f = fs::File::open(&self.path).ok()?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        let mut remaining = 64 * 1024 * 1024_usize;
+        while remaining > 0 {
+            let chunk = buf.len().min(remaining);
+            let n = f.read(&mut buf[..chunk]).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            remaining -= n;
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Some(out)
+    }
+}
+
+fn extract_pdf_metadata(path: &Path) -> Option<String> {
+    let info = PdfInfo::read_from_path(path)?;
+    let mut kept = Vec::new();
+    for val in [
+        &info.title,
+        &info.subject,
+        &info.keywords,
+        &info.author,
+        &info.creator,
+        &info.producer,
+    ] {
+        if !val.is_empty() {
+            kept.push(val.as_str());
         }
     }
     if kept.is_empty() {

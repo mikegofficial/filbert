@@ -1,8 +1,10 @@
-mod ai_client;
+pub use filbert_ai_worker::ai_client;
+pub use filbert_ai_worker::secrets;
+
 mod ai_dialog;
 mod app;
 mod rule_editor;
-mod secrets;
+mod sentence_editor;
 mod state;
 
 use filbert_core::ipc::{send_request, IpcRequest, IpcResponse};
@@ -15,8 +17,15 @@ pub const APP_ID: &str = "io.github.mikegofficial.Filbert";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && handle_cli(&args[1..]) {
-        return;
+    let mut initial_example: Option<PathBuf> = None;
+    if args.len() > 1 {
+        if args[1] == "--example" {
+            if let Some(p) = args.get(2) {
+                initial_example = Some(PathBuf::from(p));
+            }
+        } else if handle_cli(&args[1..]) {
+            return;
+        }
     }
 
     let application = adw::Application::builder().application_id(APP_ID).build();
@@ -25,8 +34,10 @@ fn main() {
         load_css();
     });
 
-    application.connect_activate(|app| {
-        app::build_main_window(app);
+    let initial_example_cell = std::cell::RefCell::new(initial_example);
+    application.connect_activate(move |app| {
+        let ex = initial_example_cell.borrow_mut().take();
+        app::build_main_window(app, ex);
     });
 
     // Pass only argv[0] so GTK doesn't reject our custom CLI flags if any slipped through.
@@ -58,6 +69,7 @@ fn handle_cli(args: &[String]) -> bool {
                 "Filbert — Automated file organizer for Linux\n\n\
                 Usage:\n  \
                   filbert                 Launch the GTK4 desktop UI\n  \
+                  filbert --example FILE  Open Filbert with an example file fingerprinted into a draft\n  \
                   filbert --status        Show background daemon status\n  \
                   filbert --pause         Pause background rule execution\n  \
                   filbert --resume        Resume background rule execution\n  \

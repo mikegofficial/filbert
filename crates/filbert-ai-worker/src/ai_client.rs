@@ -22,6 +22,7 @@ use filbert_core::ai_privacy::{
     ai_response_json_schema, build_system_prompt, scrub_user_prompt, FolderSummary,
     MAX_AI_RESPONSE_BYTES,
 };
+use filbert_core::fingerprint::RedactedExampleSummary;
 use filbert_core::{AiProviderKind, AiSettings};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -61,6 +62,11 @@ pub enum AiPromptKind {
     },
     SuggestForFolder {
         summary: FolderSummary,
+    },
+    RefineFromExamples {
+        user_prompt: String,
+        folder_label: String,
+        examples: Vec<RedactedExampleSummary>,
     },
 }
 
@@ -144,7 +150,10 @@ fn render_user_message(prompt_kind: &AiPromptKind) -> String {
             format!(
                 "Watched folder label: {folder_label}\n\
                  User request (scrubbed): {scrubbed}\n\
-                 Generate 1 to 3 safe Filbert rule proposals matching this request."
+                 Generate 1 to 3 safe Filbert rule proposals matching this request. \
+                 You may use `pdf_metadata` for PDF producer/4x6 dimensions, `source_url` for \
+                 download domains, or `ai_smart_match` (operator `matches`) for image-only or \
+                 visually fuzzy documents like rasterized shipping labels."
             )
         }
         AiPromptKind::SuggestForFolder { summary } => {
@@ -152,6 +161,24 @@ fn render_user_message(prompt_kind: &AiPromptKind) -> String {
             format!(
                 "Analyze this redacted structural folder summary (no real filenames or contents) \
                  and suggest 2 to 5 practical, safe Filbert organization rules:\n{summary_json}"
+            )
+        }
+        AiPromptKind::RefineFromExamples {
+            user_prompt,
+            folder_label,
+            examples,
+        } => {
+            let scrubbed = scrub_user_prompt(user_prompt);
+            let ex_json = serde_json::to_string_pretty(examples).unwrap_or_default();
+            format!(
+                "Watched folder label: {folder_label}\n\
+                 User goal (scrubbed): {scrubbed}\n\
+                 Redacted structural clues from user-dropped example file(s) (no personal data):\n\
+                 {ex_json}\n\
+                 Generate 1 accurate, minimal Filbert rule proposal that reliably matches these \
+                 example files. Prefer deterministic `source_url` / `pdf_metadata` / `contents` \
+                 conditions when the clues show a clear signal, or `ai_smart_match` (operator \
+                 `matches`) if the file is an image-only PDF with no text layer."
             )
         }
     }

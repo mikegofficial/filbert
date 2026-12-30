@@ -1,8 +1,10 @@
+use crate::sentence_editor::build_sentence_builder;
+use crate::state::AppController;
 use filbert_core::config::{
     Action, ArchiveFormat, CollisionPolicy, Condition, ConditionGroup, ConditionNode,
     ConditionTarget, MatchMode, Operator, Rule, SizeUnit, TimeUnit,
 };
-use filbert_core::engine::evaluate_rule;
+use filbert_core::engine::{evaluate_rule_with_ai, AiEvalContext};
 use filbert_core::metadata::{FileKind, FileMetadata};
 use filbert_core::pattern::{expand_template, TemplateContext, ACTION_TOKENS, MATCH_TOKENS};
 use gtk4::glib;
@@ -15,33 +17,89 @@ use std::rc::Rc;
 
 type RebuildFn = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
-/// Opens the Hazel-inspired modal Rule Editor window with nested All/Any/None condition groups,
-/// clickable pattern token chips, full action configuration, validation banners, and live preview.
+fn sync_window_dark_class(win: &adw::Window) {
+    let sm = adw::StyleManager::default();
+    if sm.is_dark() {
+        win.add_css_class("dark-mode");
+    } else {
+        win.remove_css_class("dark-mode");
+    }
+    let w_weak = win.downgrade();
+    sm.connect_dark_notify(move |mgr| {
+        if let Some(w) = w_weak.upgrade() {
+            if mgr.is_dark() {
+                w.add_css_class("dark-mode");
+            } else {
+                w.remove_css_class("dark-mode");
+            }
+        }
+    });
+}
+
+fn collect_scoped_files(ctrl: &AppController, rule: &Rule) -> Vec<PathBuf> {
+    let cfg = ctrl.config.borrow();
+    let mut files = Vec::new();
+    for folder in cfg.folders_for_rule(rule) {
+        files.extend(list_sorted_folder_files(&folder.path));
+    }
+    files
+}
+
+fn rule_is_advanced(rule: &Rule) -> bool {
+    let has_nested = rule
+        .root_group
+        .items
+        .iter()
+        .any(|n| matches!(n, ConditionNode::Group(_)));
+    let has_shell = rule.root_group.items.iter().any(|n| {
+        matches!(
+            n,
+            ConditionNode::Leaf(c) if c.target == ConditionTarget::PassesShellScript
+        )
+    }) || rule
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::RunShellScript { .. }));
+    has_nested || has_shell || rule.actions.len() > 1 || rule.root_group.mode != MatchMode::All
+}
+
+/// Opens the v2 Automation Editor modal: calm natural-language sentence builder at top,
+/// multi-folder live preview with `<`/`>` file stepper & live `Test AI`, and a collapsible
+/// Advanced disclosure containing the full nested All/Any/None condition tree & action stack.
 pub fn open_rule_editor<F>(
     parent: &adw::ApplicationWindow,
+    ctrl: Rc<AppController>,
     initial_rule: Rule,
-    folder_path: PathBuf,
-    folder_name: String,
     is_new: bool,
+    open_advanced: bool,
     on_save: F,
 ) where
     F: Fn(Rule) + 'static,
 {
-    let folder_files = Rc::new(RefCell::new(list_sorted_folder_files(&folder_path)));
-    let initial_sample = pick_smart_sample_file(&folder_files.borrow(), &initial_rule);
+    let initial_files = collect_scoped_files(&ctrl, &initial_rule);
+    let initial_sample = pick_smart_sample_file(&initial_files, &initial_rule);
+    let folder_files = Rc::new(RefCell::new(initial_files));
+    let folders_rc = Rc::new(RefCell::new(ctrl.config.borrow().folders.clone()));
+    let should_expand_adv = open_advanced || rule_is_advanced(&initial_rule);
     let rule_rc = Rc::new(RefCell::new(initial_rule));
     let on_save = Rc::new(on_save);
     let preview_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(initial_sample));
 
     let win = adw::Window::builder()
-        .title(if is_new { "New Rule" } else { "Edit Rule" })
+        .title(if is_new {
+            "New Automation"
+        } else {
+            "Edit Automation"
+        })
         .transient_for(parent)
         .modal(true)
-        .default_width(860)
+        .default_width(820)
         .default_height(740)
         .build();
+    win.add_css_class("filbert-window");
+    sync_window_dark_class(&win);
 
-    // Allow Escape to cancel/close the modal cleanly.
+    // Allow Escape to close cleanly.
     {
         let w = win.clone();
         let key_ctrl = gtk4::EventControllerKey::new();
@@ -57,12 +115,14 @@ pub fn open_rule_editor<F>(
 
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
+    header.add_css_class("filbert-header");
     header.set_show_end_title_buttons(false);
     header.set_show_start_title_buttons(false);
 
     let cancel_btn = gtk4::Button::with_label("Cancel");
-    let save_btn = gtk4::Button::with_label("Save Rule");
-    save_btn.add_css_class("suggested-action");
+    cancel_btn.add_css_class("secondary-pill");
+    let save_btn = gtk4::Button::with_label("Save Automation");
+    save_btn.add_css_class("primary-pill");
     header.pack_start(&cancel_btn);
     header.pack_end(&save_btn);
     outer.append(&header);
@@ -72,115 +132,74 @@ pub fn open_rule_editor<F>(
         .hscrollbar_policy(gtk4::PolicyType::Never)
         .build();
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 16);
-    content.set_margin_top(16);
-    content.set_margin_bottom(24);
-    content.set_margin_start(20);
-    content.set_margin_end(20);
+    content.set_margin_top(12);
+    content.set_margin_bottom(28);
+    content.set_margin_start(22);
+    content.set_margin_end(22);
 
-    // Inline validation error banner (shown when clicking Save on an invalid rule).
+    // Inline validation banner
     let error_banner = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    error_banner.add_css_class("error-banner");
+    error_banner.add_css_class("validation-banner");
     error_banner.set_visible(false);
     content.append(&error_banner);
 
-    // Basics card: Name, Description, Enabled, and conditional Max Subfolder Depth.
-    let basics_group = adw::PreferencesGroup::builder()
-        .title("Rule Details")
-        .build();
-    let name_row = adw::EntryRow::builder()
-        .title("Rule Name")
+    // 1. Clean Basics Card (no heavy AdwPreferencesGroup chrome)
+    let basics_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    basics_card.add_css_class("surface-card");
+
+    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let name_entry = gtk4::Entry::builder()
         .text(&rule_rc.borrow().name)
+        .placeholder_text("Automation name…")
+        .hexpand(true)
         .build();
-    let desc_row = adw::EntryRow::builder()
-        .title("Notes (optional)")
+    name_entry.add_css_class("goal-input");
+
+    let enabled_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    enabled_box.set_valign(gtk4::Align::Center);
+    let enabled_lbl = gtk4::Label::new(Some("Active"));
+    enabled_lbl.add_css_class("muted-caption");
+    let enabled_sw = gtk4::Switch::new();
+    enabled_sw.set_active(rule_rc.borrow().enabled);
+    enabled_sw.set_valign(gtk4::Align::Center);
+    enabled_box.append(&enabled_lbl);
+    enabled_box.append(&enabled_sw);
+
+    top_row.append(&name_entry);
+    top_row.append(&enabled_box);
+    basics_card.append(&top_row);
+
+    let desc_entry = gtk4::Entry::builder()
         .text(&rule_rc.borrow().description)
+        .placeholder_text("Optional note…")
         .build();
-    let enabled_row = adw::SwitchRow::builder()
-        .title("Enabled")
-        .subtitle("Run this rule automatically when watching this folder")
-        .active(rule_rc.borrow().enabled)
-        .build();
-    let depth_row = adw::SpinRow::with_range(1.0, 10.0, 1.0);
-    depth_row.set_title("Max Subfolder Depth");
-    depth_row.set_subtitle("Limit when using \"Run rules on subfolder contents\"");
-    depth_row.set_value(rule_rc.borrow().max_subfolder_depth as f64);
-    depth_row.set_visible(
-        rule_rc
-            .borrow()
-            .actions
-            .iter()
-            .any(|a| matches!(a, Action::DescendSubfolders)),
-    );
+    basics_card.append(&desc_entry);
+    content.append(&basics_card);
 
-    basics_group.add(&name_row);
-    basics_group.add(&desc_row);
-    basics_group.add(&enabled_row);
-    basics_group.add(&depth_row);
-    content.append(&basics_group);
-
-    // Conditions section
-    let cond_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let cond_title = gtk4::Label::builder()
-        .label("Conditions")
+    // 2. Natural-Language Sentence Builder Card
+    let sentence_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    sentence_card.add_css_class("surface-card");
+    let sent_eyebrow = gtk4::Label::builder()
+        .label("AUTOMATION FLOW  —  CLICK ANY PILL TO EDIT")
         .xalign(0.0)
-        .hexpand(true)
         .build();
-    cond_title.add_css_class("heading");
-    cond_header.append(&cond_title);
-    let cond_hint = gtk4::Label::builder()
-        .label("Combine nested All / Any / None groups")
-        .build();
-    cond_hint.add_css_class("dim-label");
-    cond_hint.add_css_class("caption");
-    cond_header.append(&cond_hint);
-    content.append(&cond_header);
+    sent_eyebrow.add_css_class("section-heading");
+    sentence_card.append(&sent_eyebrow);
 
-    let conditions_host = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    content.append(&conditions_host);
+    let sentence_host = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    sentence_card.append(&sentence_host);
+    content.append(&sentence_card);
 
-    // Actions section
-    let act_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-    let act_title = gtk4::Label::builder()
-        .label("Do the following actions in order")
-        .xalign(0.0)
-        .hexpand(true)
-        .build();
-    act_title.add_css_class("heading");
-    act_header.append(&act_title);
-
-    let add_action_btn = gtk4::MenuButton::builder()
-        .label("+ Add Action")
-        .build();
-    let action_popover = gtk4::Popover::new();
-    let action_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    action_menu_box.set_margin_top(6);
-    action_menu_box.set_margin_bottom(6);
-    action_menu_box.set_margin_start(6);
-    action_menu_box.set_margin_end(6);
-    let action_scroll = gtk4::ScrolledWindow::builder()
-        .max_content_height(360)
-        .propagate_natural_height(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&action_menu_box)
-        .build();
-    action_popover.set_child(Some(&action_scroll));
-    add_action_btn.set_popover(Some(&action_popover));
-    act_header.append(&add_action_btn);
-    content.append(&act_header);
-
-    let actions_host = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    content.append(&actions_host);
-
-    // Live Preview Drawer
-    let preview_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    // 3. Live Preview Card
+    let preview_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     preview_card.add_css_class("preview-card");
 
     let prev_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let prev_title = gtk4::Label::builder()
-        .label("Live Rule Preview")
+        .label("Live Preview")
         .xalign(0.0)
         .build();
-    prev_title.add_css_class("heading");
+    prev_title.add_css_class("auto-title");
     prev_hdr.append(&prev_title);
 
     let folder_summary_badge = gtk4::Label::new(None);
@@ -193,13 +212,25 @@ pub fn open_rule_editor<F>(
     prev_spacer.set_hexpand(true);
     prev_hdr.append(&prev_spacer);
 
+    let test_ai_btn = gtk4::Button::with_label("✦ Test AI");
+    test_ai_btn.add_css_class("sentence-pill");
+    test_ai_btn.add_css_class("pill-ai");
+    test_ai_btn.set_tooltip_text(Some("Classify the current sample file now and cache the verdict"));
+    test_ai_btn.set_visible(rule_rc.borrow().uses_ai_smart_match());
+
     let prev_file_btn = gtk4::Button::from_icon_name("go-previous-symbolic");
-    prev_file_btn.set_tooltip_text(Some("Previous file in folder"));
+    prev_file_btn.set_tooltip_text(Some("Previous file"));
+    prev_file_btn.add_css_class("compact-btn");
     let next_file_btn = gtk4::Button::from_icon_name("go-next-symbolic");
-    next_file_btn.set_tooltip_text(Some("Next file in folder"));
+    next_file_btn.set_tooltip_text(Some("Next file"));
+    next_file_btn.add_css_class("compact-btn");
     let pick_file_btn = gtk4::Button::with_label("Choose File…");
+    pick_file_btn.add_css_class("compact-btn");
     let refresh_prev_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
-    refresh_prev_btn.set_tooltip_text(Some("Re-evaluate preview"));
+    refresh_prev_btn.set_tooltip_text(Some("Refresh files"));
+    refresh_prev_btn.add_css_class("compact-btn");
+
+    prev_hdr.append(&test_ai_btn);
     prev_hdr.append(&prev_file_btn);
     prev_hdr.append(&next_file_btn);
     prev_hdr.append(&pick_file_btn);
@@ -210,54 +241,162 @@ pub fn open_rule_editor<F>(
     preview_card.append(&preview_results);
     content.append(&preview_card);
 
+    // 4. Collapsible Advanced Disclosure (Full Nested All/Any/None Tree & Ordered Action Stack)
+    let adv_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    adv_card.add_css_class("surface-card");
+    let adv_expander = gtk4::Expander::builder()
+        .label("Advanced conditions, capture tokens & multi-step actions")
+        .expanded(should_expand_adv)
+        .build();
+    let adv_body = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    adv_body.set_margin_top(12);
+
+    // Optional cloud AI Smart Match toggle (shown when rule uses AiSmartMatch)
+    let cloud_optin_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let cloud_text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    cloud_text.set_hexpand(true);
+    let cloud_lbl = gtk4::Label::builder()
+        .label("Allow cloud AI for AI Smart Match (PII-scrubbed text only, never images)")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    cloud_lbl.add_css_class("caption");
+    let cloud_sub = gtk4::Label::builder()
+        .label("Off by default: background Smart Match runs strictly on local Ollama with optional page-1 vision.")
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    cloud_sub.add_css_class("muted-caption");
+    cloud_text.append(&cloud_lbl);
+    cloud_text.append(&cloud_sub);
+    let cloud_sw = gtk4::Switch::new();
+    cloud_sw.set_active(rule_rc.borrow().ai_smart_match_allow_cloud);
+    cloud_sw.set_valign(gtk4::Align::Center);
+    cloud_optin_row.append(&cloud_text);
+    cloud_optin_row.append(&cloud_sw);
+    cloud_optin_row.set_visible(rule_rc.borrow().uses_ai_smart_match());
+    adv_body.append(&cloud_optin_row);
+
+    // Conditional Max Subfolder Depth row (only visible when DescendSubfolders action exists)
+    let depth_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let depth_lbl = gtk4::Label::builder()
+        .label("Max Subfolder Depth (for subfolder descent)")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    depth_lbl.add_css_class("caption");
+    let depth_spin = gtk4::SpinButton::with_range(1.0, 10.0, 1.0);
+    depth_spin.set_value(rule_rc.borrow().max_subfolder_depth as f64);
+    depth_box.append(&depth_lbl);
+    depth_box.append(&depth_spin);
+    depth_box.set_visible(
+        rule_rc
+            .borrow()
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::DescendSubfolders)),
+    );
+    adv_body.append(&depth_box);
+
+    // Conditions host
+    let cond_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let cond_title = gtk4::Label::builder()
+        .label("Conditions")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    cond_title.add_css_class("heading");
+    cond_header.append(&cond_title);
+    let cond_hint = gtk4::Label::new(Some("Nested All / Any / None groups"));
+    cond_hint.add_css_class("muted-caption");
+    cond_header.append(&cond_hint);
+    adv_body.append(&cond_header);
+
+    let conditions_host = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    adv_body.append(&conditions_host);
+
+    // Actions host
+    let act_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let act_title = gtk4::Label::builder()
+        .label("Actions in order")
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+    act_title.add_css_class("heading");
+    act_header.append(&act_title);
+
+    let add_action_btn = gtk4::MenuButton::builder().label("+ Add Action").build();
+    let action_popover = gtk4::Popover::new();
+    let action_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    action_menu_box.set_margin_top(6);
+    action_menu_box.set_margin_bottom(6);
+    action_menu_box.set_margin_start(6);
+    action_menu_box.set_margin_end(6);
+    let action_scroll = gtk4::ScrolledWindow::builder()
+        .max_content_height(340)
+        .propagate_natural_height(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&action_menu_box)
+        .build();
+    action_popover.set_child(Some(&action_scroll));
+    add_action_btn.set_popover(Some(&action_popover));
+    act_header.append(&add_action_btn);
+    adv_body.append(&act_header);
+
+    let actions_host = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    adv_body.append(&actions_host);
+
+    adv_expander.set_child(Some(&adv_body));
+    adv_card.append(&adv_expander);
+    content.append(&adv_card);
+
     scroll.set_child(Some(&content));
     outer.append(&scroll);
     win.set_content(Some(&outer));
 
-    // Shared rebuilders using Weak-safe Rc closures.
     let render_preview_fn: RebuildFn = Rc::new(RefCell::new(None));
     let render_conds_fn: RebuildFn = Rc::new(RefCell::new(None));
     let render_acts_fn: RebuildFn = Rc::new(RefCell::new(None));
+    let render_sentence_fn: RebuildFn = Rc::new(RefCell::new(None));
 
     // Preview renderer
     {
         let rule_rc = Rc::clone(&rule_rc);
+        let ctrl_c = Rc::clone(&ctrl);
         let preview_file = Rc::clone(&preview_file);
         let folder_files_rc = Rc::clone(&folder_files);
         let preview_results = preview_results.clone();
         let folder_summary_badge = folder_summary_badge.clone();
         let prev_btn_ref = prev_file_btn.clone();
         let next_btn_ref = next_file_btn.clone();
-        let folder_name = folder_name.clone();
+        let test_ai_ref = test_ai_btn.clone();
+        let cloud_row_ref = cloud_optin_row.clone();
+        let cloud_sw_ref = cloud_sw.clone();
         let f: Rc<dyn Fn()> = Rc::new(move || {
             clear_box(&preview_results);
             let rule = rule_rc.borrow().clone();
+            let uses_ai = rule.uses_ai_smart_match();
+            test_ai_ref.set_visible(uses_ai);
+            cloud_row_ref.set_visible(uses_ai);
+            if cloud_sw_ref.is_active() != rule.ai_smart_match_allow_cloud {
+                cloud_sw_ref.set_active(rule.ai_smart_match_allow_cloud);
+            }
+
             let files_list = folder_files_rc.borrow();
             let total_files = files_list.len();
             prev_btn_ref.set_sensitive(total_files > 1);
             next_btn_ref.set_sensitive(total_files > 1);
 
-            // Show live folder-wide match summary when rules don't invoke slow Contents/Shell
-            // extraction on every keystroke; for Contents rules, show the folder file count.
+            let scope_name = rule.scope_label(&ctrl_c.config.borrow().folders);
+
             if total_files > 0 {
                 if !rule_uses_expensive_checks(&rule) {
-                    let sample_cap = total_files.min(100);
-                    let mut hits = 0usize;
-                    for p in files_list.iter().take(sample_cap) {
-                        if let Ok(m) = FileMetadata::from_path(p) {
-                            let mut tc = None;
-                            if filbert_core::engine::evaluate_rule_safe(&rule, &m, None, &mut tc, false)
-                                .matched
-                            {
-                                hits += 1;
-                            }
-                        }
-                    }
-                    let label = if total_files > sample_cap {
-                        format!("Matches {hits} of first {sample_cap} files")
-                    } else {
-                        format!("Matches {hits} of {total_files} in {folder_name}")
-                    };
+                    let preview_scope = ctrl_c.preview_rule_scope(&rule);
+                    let hits = preview_scope.matched_files.len();
+                    let label = format!(
+                        "Matches {hits} of {} in {scope_name}",
+                        preview_scope.scanned_files
+                    );
                     folder_summary_badge.set_text(&label);
                     folder_summary_badge.remove_css_class("badge-match");
                     folder_summary_badge.remove_css_class("badge-error");
@@ -266,7 +405,7 @@ pub fn open_rule_editor<F>(
                     }
                     folder_summary_badge.set_visible(true);
                 } else {
-                    folder_summary_badge.set_text(&format!("{total_files} files in {folder_name}"));
+                    folder_summary_badge.set_text(&format!("{total_files} files in {scope_name}"));
                     folder_summary_badge.remove_css_class("badge-match");
                     folder_summary_badge.remove_css_class("badge-error");
                     folder_summary_badge.set_visible(true);
@@ -277,11 +416,11 @@ pub fn open_rule_editor<F>(
 
             let Some(ref file_path) = *preview_file.borrow() else {
                 let lbl = gtk4::Label::builder()
-                    .label("No sample file selected. Click \"Choose File…\" to test this rule live.")
+                    .label("No sample files in the selected folder(s). Click \"Choose File…\" to test any file.")
                     .xalign(0.0)
                     .wrap(true)
                     .build();
-                lbl.add_css_class("dim-label");
+                lbl.add_css_class("muted-caption");
                 preview_results.append(&lbl);
                 return;
             };
@@ -290,13 +429,29 @@ pub fn open_rule_editor<F>(
                     .label(format!("Cannot inspect {}", file_path.display()))
                     .xalign(0.0)
                     .build();
-                lbl.add_css_class("dim-label");
+                lbl.add_css_class("muted-caption");
                 preview_results.append(&lbl);
                 return;
             };
 
+            let ai_settings = ctrl_c.config.borrow().ai.clone();
+            let mut st_clone = ctrl_c.state.borrow().clone();
+            let last_matched = st_clone.last_matched_for(file_path);
             let mut text_cache = None;
-            let eval = evaluate_rule(&rule, &meta, None, &mut text_cache);
+            let mut ai_ctx = AiEvalContext {
+                ai_settings: &ai_settings,
+                state: &mut st_clone,
+                allow_cloud: rule.ai_smart_match_allow_cloud,
+                spawn_worker: false,
+            };
+            let eval = evaluate_rule_with_ai(
+                &rule,
+                &meta,
+                last_matched,
+                &mut text_cache,
+                true,
+                Some(&mut ai_ctx),
+            );
 
             let pos_hint = files_list
                 .iter()
@@ -315,7 +470,7 @@ pub fn open_rule_editor<F>(
             top.append(&file_lbl);
 
             let badge = gtk4::Label::new(Some(if eval.matched {
-                "MATCHES RULE"
+                "MATCHES"
             } else {
                 "NO MATCH"
             }));
@@ -333,14 +488,21 @@ pub fn open_rule_editor<F>(
                 let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 let icon = gtk4::Label::new(Some(if tr.matched { "✓" } else { "✗" }));
                 icon.add_css_class("trace-icon-badge");
-                icon.add_css_class(if tr.matched { "badge-match" } else { "badge-error" });
+                icon.add_css_class(if tr.matched {
+                    "badge-match"
+                } else {
+                    "badge-error"
+                });
                 icon.set_valign(gtk4::Align::Start);
                 icon.set_halign(gtk4::Align::Center);
                 row.append(&icon);
 
                 let text = if let Some(err) = &tr.error {
                     format!("{} — error: {err}", tr.description)
-                } else if tr.actual.starts_with('(') && tr.actual.ends_with(')') && tr.actual.len() > 2 {
+                } else if tr.actual.starts_with('(')
+                    && tr.actual.ends_with(')')
+                    && tr.actual.len() > 2
+                {
                     format!(
                         "{}  — {}",
                         tr.description,
@@ -379,12 +541,11 @@ pub fn open_rule_editor<F>(
                 preview_results.append(&cap_lbl);
             }
 
-            // Show live expanded filename / subfolder preview when matched!
             if eval.matched {
                 let ctx = TemplateContext {
                     meta: &meta,
                     rule_name: &rule.name,
-                    folder_name: &folder_name,
+                    folder_name: &scope_name,
                     captures: &eval.captures,
                     counter: 1,
                     now: jiff::Timestamp::now(),
@@ -395,7 +556,7 @@ pub fn open_rule_editor<F>(
                             Some(format!("Would rename to: {}", expand_template(pattern, &ctx)))
                         }
                         Action::SortIntoSubfolder { pattern, .. } => Some(format!(
-                            "Would sort into subfolder: {}/",
+                            "Would sort into: {}/",
                             expand_template(pattern, &ctx)
                         )),
                         Action::Notify { title, body } => Some(format!(
@@ -420,12 +581,86 @@ pub fn open_rule_editor<F>(
         *render_preview_fn.borrow_mut() = Some(f);
     }
 
-    // Condition tree renderer
+    // Sentence builder renderer (stays in sync when Advanced tree mutates the rule)
+    {
+        let sentence_host = sentence_host.clone();
+        let rule_rc = Rc::clone(&rule_rc);
+        let folders_rc = Rc::clone(&folders_rc);
+        let ctrl_c = Rc::clone(&ctrl);
+        let folder_files_rc = Rc::clone(&folder_files);
+        let preview_file = Rc::clone(&preview_file);
+        let render_conds_ref = Rc::clone(&render_conds_fn);
+        let render_acts_ref = Rc::clone(&render_acts_fn);
+        let render_prev_ref = Rc::clone(&render_preview_fn);
+        let win_weak = win.upcast_ref::<gtk4::Window>().downgrade();
+
+        let f: Rc<dyn Fn()> = Rc::new(move || {
+            clear_box(&sentence_host);
+            let on_add = {
+                let c = Rc::clone(&ctrl_c);
+                Rc::new(move |path: PathBuf| {
+                    let id = c.config.borrow_mut().ensure_folder_watched(path);
+                    c.save_config();
+                    id
+                })
+            };
+            let on_change = {
+                let c = Rc::clone(&ctrl_c);
+                let r = Rc::clone(&rule_rc);
+                let ff = Rc::clone(&folder_files_rc);
+                let pf = Rc::clone(&preview_file);
+                let rc = Rc::clone(&render_conds_ref);
+                let ra = Rc::clone(&render_acts_ref);
+                let rp = Rc::clone(&render_prev_ref);
+                Rc::new(move || {
+                    let refreshed = collect_scoped_files(&c, &r.borrow());
+                    let keep = pf
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|p| refreshed.contains(p));
+                    if !keep {
+                        *pf.borrow_mut() = pick_smart_sample_file(&refreshed, &r.borrow());
+                    }
+                    *ff.borrow_mut() = refreshed;
+                    if let Some(f) = rc.borrow().as_ref() {
+                        f();
+                    }
+                    if let Some(f) = ra.borrow().as_ref() {
+                        f();
+                    }
+                    if let Some(f) = rp.borrow().as_ref() {
+                        f();
+                    }
+                })
+            };
+            let widget = build_sentence_builder(
+                Rc::clone(&rule_rc),
+                Rc::clone(&folders_rc),
+                win_weak.clone(),
+                on_add,
+                on_change,
+            );
+            sentence_host.append(&widget);
+        });
+        *render_sentence_fn.borrow_mut() = Some(f);
+    }
+
+    // Condition tree renderer (Advanced)
     {
         let rule_rc = Rc::clone(&rule_rc);
         let conditions_host = conditions_host.clone();
         let render_conds_ref = Rc::clone(&render_conds_fn);
         let render_prev_ref = Rc::clone(&render_preview_fn);
+        let render_sent_ref = Rc::clone(&render_sentence_fn);
+
+        let sync_prev_and_sent: RebuildFn = Rc::new(RefCell::new(Some(Rc::new(move || {
+            if let Some(f) = render_sent_ref.borrow().as_ref() {
+                f();
+            }
+            if let Some(f) = render_prev_ref.borrow().as_ref() {
+                f();
+            }
+        }))));
 
         let f: Rc<dyn Fn()> = Rc::new(move || {
             clear_box(&conditions_host);
@@ -434,21 +669,31 @@ pub fn open_rule_editor<F>(
                 vec![],
                 true,
                 Rc::clone(&render_conds_ref),
-                Rc::clone(&render_prev_ref),
+                Rc::clone(&sync_prev_and_sent),
             );
             conditions_host.append(&group_widget);
         });
         *render_conds_fn.borrow_mut() = Some(f);
     }
 
-    // Action list renderer (also toggles Max Subfolder Depth visibility)
+    // Action list renderer (Advanced)
     {
         let rule_rc = Rc::clone(&rule_rc);
         let actions_host = actions_host.clone();
-        let depth_row_ref = depth_row.clone();
+        let depth_box_ref = depth_box.clone();
         let render_acts_ref = Rc::clone(&render_acts_fn);
         let render_prev_ref = Rc::clone(&render_preview_fn);
+        let render_sent_ref = Rc::clone(&render_sentence_fn);
         let win_weak = win.downgrade();
+
+        let sync_prev_and_sent: RebuildFn = Rc::new(RefCell::new(Some(Rc::new(move || {
+            if let Some(f) = render_sent_ref.borrow().as_ref() {
+                f();
+            }
+            if let Some(f) = render_prev_ref.borrow().as_ref() {
+                f();
+            }
+        }))));
 
         let f: Rc<dyn Fn()> = Rc::new(move || {
             clear_box(&actions_host);
@@ -461,13 +706,13 @@ pub fn open_rule_editor<F>(
                         .any(|a| matches!(a, Action::DescendSubfolders)),
                 )
             };
-            depth_row_ref.set_visible(has_descend);
+            depth_box_ref.set_visible(has_descend);
             if actions_len == 0 {
                 let empty = gtk4::Label::builder()
-                    .label("No actions yet. Click \"+ Add Action\" to choose what Filbert should do.")
+                    .label("No actions yet. Click \"+ Add Action\" to add a step.")
                     .xalign(0.0)
                     .build();
-                empty.add_css_class("dim-label");
+                empty.add_css_class("muted-caption");
                 actions_host.append(&empty);
                 return;
             }
@@ -478,7 +723,7 @@ pub fn open_rule_editor<F>(
                     actions_len,
                     win_weak.clone(),
                     Rc::clone(&render_acts_ref),
-                    Rc::clone(&render_prev_ref),
+                    Rc::clone(&sync_prev_and_sent),
                 );
                 actions_host.append(&card);
             }
@@ -497,6 +742,7 @@ pub fn open_rule_editor<F>(
         let rule_rc = Rc::clone(&rule_rc);
         let render_acts_ref = Rc::clone(&render_acts_fn);
         let render_prev_ref = Rc::clone(&render_preview_fn);
+        let render_sent_ref = Rc::clone(&render_sentence_fn);
         let pop = action_popover.clone();
         btn.connect_clicked(move |_| {
             rule_rc
@@ -507,6 +753,9 @@ pub fn open_rule_editor<F>(
             if let Some(f) = render_acts_ref.borrow().as_ref() {
                 f();
             }
+            if let Some(f) = render_sent_ref.borrow().as_ref() {
+                f();
+            }
             if let Some(f) = render_prev_ref.borrow().as_ref() {
                 f();
             }
@@ -514,11 +763,11 @@ pub fn open_rule_editor<F>(
         action_menu_box.append(&btn);
     }
 
-    // Bind basic field edits
+    // Bind basic fields
     {
         let r = Rc::clone(&rule_rc);
         let prev = Rc::clone(&render_preview_fn);
-        name_row.connect_changed(move |entry| {
+        name_entry.connect_changed(move |entry| {
             r.borrow_mut().name = entry.text().to_string();
             if let Some(f) = prev.borrow().as_ref() {
                 f();
@@ -527,24 +776,68 @@ pub fn open_rule_editor<F>(
     }
     {
         let r = Rc::clone(&rule_rc);
-        desc_row.connect_changed(move |entry| {
+        desc_entry.connect_changed(move |entry| {
             r.borrow_mut().description = entry.text().to_string();
         });
     }
     {
         let r = Rc::clone(&rule_rc);
-        enabled_row.connect_active_notify(move |sw| {
-            r.borrow_mut().enabled = sw.is_active();
+        enabled_sw.connect_state_set(move |_, active| {
+            r.borrow_mut().enabled = active;
+            glib::Propagation::Proceed
         });
     }
     {
         let r = Rc::clone(&rule_rc);
-        depth_row.connect_value_notify(move |sp| {
+        let rs = Rc::clone(&render_sentence_fn);
+        let rp = Rc::clone(&render_preview_fn);
+        cloud_sw.connect_state_set(move |_, active| {
+            r.borrow_mut().ai_smart_match_allow_cloud = active;
+            if let Some(f) = rs.borrow().as_ref() {
+                f();
+            }
+            if let Some(f) = rp.borrow().as_ref() {
+                f();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let r = Rc::clone(&rule_rc);
+        depth_spin.connect_value_changed(move |sp| {
             r.borrow_mut().max_subfolder_depth = sp.value().round() as u32;
         });
     }
 
-    // Prev / Next sample file stepper in Live Preview
+    // Live "Test AI" button (runs filbert-ai-worker on current sample file and caches verdict)
+    {
+        let ctrl_c = Rc::clone(&ctrl);
+        let rule_rc = Rc::clone(&rule_rc);
+        let preview_file = Rc::clone(&preview_file);
+        let rp = Rc::clone(&render_preview_fn);
+        let btn_c = test_ai_btn.clone();
+        test_ai_btn.connect_clicked(move |_| {
+            let Some(path) = preview_file.borrow().clone() else {
+                return;
+            };
+            let rule_snap = rule_rc.borrow().clone();
+            btn_c.set_sensitive(false);
+            btn_c.set_label("Classifying…");
+            let ctrl_done = Rc::clone(&ctrl_c);
+            let rp_done = Rc::clone(&rp);
+            let btn_done = btn_c.clone();
+            glib::idle_add_local_once(move || {
+                let _ = ctrl_done.test_rule_live_with_ai(&rule_snap, &path);
+                btn_done.set_label("✦ Test AI");
+                btn_done.set_sensitive(true);
+                if let Some(f) = rp_done.borrow().as_ref() {
+                    f();
+                }
+            });
+        });
+    }
+
+    // Prev / Next sample file stepper
     {
         let preview_file = Rc::clone(&preview_file);
         let folder_files_rc = Rc::clone(&folder_files);
@@ -595,17 +888,24 @@ pub fn open_rule_editor<F>(
             }
         });
     }
-    // Choose sample file for Live Preview
     {
         let win_c = win.clone();
         let preview_file = Rc::clone(&preview_file);
-        let folder_path = folder_path.clone();
+        let ctrl_c = Rc::clone(&ctrl);
+        let rule_rc = Rc::clone(&rule_rc);
         let render_prev_ref = Rc::clone(&render_preview_fn);
         pick_file_btn.connect_clicked(move |_| {
-            let dialog = gtk4::FileDialog::builder()
-                .title("Choose Sample File for Preview")
-                .initial_folder(&gtk4::gio::File::for_path(&folder_path))
-                .build();
+            let mut builder = gtk4::FileDialog::builder().title("Choose Sample File for Preview");
+            if let Some(first_dir) = ctrl_c
+                .config
+                .borrow()
+                .folders_for_rule(&rule_rc.borrow())
+                .first()
+                .map(|f| f.path.clone())
+            {
+                builder = builder.initial_folder(&gtk4::gio::File::for_path(&first_dir));
+            }
+            let dialog = builder.build();
             let pf = Rc::clone(&preview_file);
             let rp = Rc::clone(&render_prev_ref);
             dialog.open(Some(&win_c), gtk4::gio::Cancellable::NONE, move |res| {
@@ -624,14 +924,11 @@ pub fn open_rule_editor<F>(
         let folder_files_rc = Rc::clone(&folder_files);
         let preview_file = Rc::clone(&preview_file);
         let rule_rc = Rc::clone(&rule_rc);
-        let folder_path = folder_path.clone();
+        let ctrl_c = Rc::clone(&ctrl);
         let rp = Rc::clone(&render_preview_fn);
         refresh_prev_btn.connect_clicked(move |_| {
-            let refreshed = list_sorted_folder_files(&folder_path);
-            let keep_current = preview_file
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.exists());
+            let refreshed = collect_scoped_files(&ctrl_c, &rule_rc.borrow());
+            let keep_current = preview_file.borrow().as_ref().is_some_and(|p| p.exists());
             if !keep_current {
                 let sample = pick_smart_sample_file(&refreshed, &rule_rc.borrow());
                 *preview_file.borrow_mut() = sample;
@@ -683,6 +980,9 @@ pub fn open_rule_editor<F>(
     }
 
     // Initial render
+    if let Some(f) = render_sentence_fn.borrow().as_ref() {
+        f();
+    }
     if let Some(f) = render_conds_fn.borrow().as_ref() {
         f();
     }
@@ -885,7 +1185,10 @@ fn build_condition_row(
 
     // Operator dropdown
     let ops = cond.target.operators();
-    let op_labels: Vec<&str> = ops.iter().map(|o| o.label()).collect();
+    let op_labels: Vec<&str> = ops
+        .iter()
+        .map(|o| o.label_for_target(cond.target))
+        .collect();
     let op_dd = gtk4::DropDown::new(
         Some(gtk4::StringList::new(&op_labels)),
         gtk4::Expression::NONE,
@@ -937,6 +1240,8 @@ fn build_condition_row(
                 .hexpand(!is_compact_num)
                 .placeholder_text(match cond.target {
                     ConditionTarget::PassesShellScript => "e.g. grep -q invoice \"$FILBERT_FILE\"",
+                    ConditionTarget::AiSmartMatch => "e.g. eBay shipping label, medical bill…",
+                    ConditionTarget::PdfMetadata => "e.g. Pitney Bowes, 4x6 shipping label…",
                     ConditionTarget::DateAdded
                     | ConditionTarget::DateModified
                     | ConditionTarget::DateAccessed
@@ -956,7 +1261,9 @@ fn build_condition_row(
                 entry.set_width_chars(6);
                 entry.set_max_width_chars(10);
             }
-            if cond.operator.uses_pattern() || cond.target == ConditionTarget::PassesShellScript {
+            if (cond.operator.uses_pattern() && cond.target != ConditionTarget::AiSmartMatch)
+                || cond.target == ConditionTarget::PassesShellScript
+            {
                 entry.add_css_class("monospace");
             }
             let r_c = Rc::clone(rule_rc);
@@ -1041,6 +1348,7 @@ fn build_condition_row(
             | ConditionTarget::FullName
             | ConditionTarget::Comment
             | ConditionTarget::SourceUrl
+            | ConditionTarget::PdfMetadata
             | ConditionTarget::Contents
             | ConditionTarget::Tags
     ) && cond.operator.needs_value()
@@ -1082,7 +1390,7 @@ fn build_condition_row(
     outer.append(&row);
 
     // Pattern Token Chips bar when operator uses pattern matching!
-    if cond.operator.uses_pattern() {
+    if cond.operator.uses_pattern() && cond.target != ConditionTarget::AiSmartMatch {
         if let Some(entry) = pattern_entry_opt {
             let chips = gtk4::FlowBox::builder()
                 .selection_mode(gtk4::SelectionMode::None)
@@ -1749,6 +2057,18 @@ fn pick_smart_sample_file(files: &[PathBuf], rule: &Rule) -> Option<PathBuf> {
     if files.is_empty() {
         return None;
     }
+    // 1. Prefer an actually matching file (deterministic checks only — never spawns shell/AI).
+    for p in files.iter().take(24) {
+        if let Ok(meta) = FileMetadata::from_path(p) {
+            let mut text_cache = None;
+            let eval = evaluate_rule_with_ai(rule, &meta, None, &mut text_cache, false, None);
+            if eval.matched {
+                return Some(p.clone());
+            }
+        }
+    }
+
+    // 2. Otherwise fall back to the first file matching a Kind or Extension hint.
     let mut kinds = Vec::new();
     let mut exts = Vec::new();
     collect_kind_and_ext_hints(&rule.root_group, &mut kinds, &mut exts);
@@ -1779,7 +2099,10 @@ fn group_uses_expensive_checks(group: &ConditionGroup) -> bool {
     group.items.iter().any(|item| match item {
         ConditionNode::Leaf(c) => matches!(
             c.target,
-            ConditionTarget::Contents | ConditionTarget::PassesShellScript
+            ConditionTarget::Contents
+                | ConditionTarget::PdfMetadata
+                | ConditionTarget::AiSmartMatch
+                | ConditionTarget::PassesShellScript
         ),
         ConditionNode::Group(sub) => group_uses_expensive_checks(sub),
     })

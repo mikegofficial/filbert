@@ -7,7 +7,7 @@
 use crate::actions::verify_canonical_within;
 use crate::config::{
     Action, ArchiveFormat, CollisionPolicy, Condition, ConditionGroup, ConditionNode,
-    ConditionTarget, MatchMode, Operator, Rule, RuleOrigin, SizeUnit, TimeUnit,
+    ConditionTarget, MatchMode, Operator, Rule, RuleOrigin, RuleScope, SizeUnit, TimeUnit,
 };
 use crate::engine::{evaluate_rule_safe, is_globally_ignored};
 use crate::metadata::{FileKind, FileMetadata};
@@ -601,7 +601,9 @@ pub fn ai_response_json_schema() -> Value {
                                             "tags",
                                             "comment",
                                             "source_url",
+                                            "pdf_metadata",
                                             "contents",
+                                            "ai_smart_match",
                                             "is_hidden",
                                             "is_locked",
                                             "is_directory",
@@ -995,12 +997,14 @@ fn sanitize_single_proposal(
         id: Uuid::new_v4().to_string(),
         name,
         enabled: false, // ALWAYS disabled by default
+        scope: RuleScope::AllWatched,
         root_group: ConditionGroup::new(mode, cond_nodes),
         actions,
         description: rationale.clone(),
         max_subfolder_depth: raw.max_subfolder_depth.clamp(1, 3),
         origin: RuleOrigin::Ai,
         ai_confirmed: false,
+        ai_smart_match_allow_cloud: false, // ALWAYS local-only until explicitly opted in
     };
 
     let val_errors = rule.validate();
@@ -1050,7 +1054,9 @@ fn sanitize_condition(
         "tags" => ConditionTarget::Tags,
         "comment" => ConditionTarget::Comment,
         "source_url" => ConditionTarget::SourceUrl,
+        "pdf_metadata" => ConditionTarget::PdfMetadata,
         "contents" => ConditionTarget::Contents,
+        "ai_smart_match" => ConditionTarget::AiSmartMatch,
         "is_hidden" => ConditionTarget::IsHidden,
         "is_locked" => ConditionTarget::IsLocked,
         "is_directory" => ConditionTarget::IsDirectory,
@@ -1104,8 +1110,8 @@ fn sanitize_condition(
         value = value.trim_start_matches('.').to_ascii_lowercase();
     }
 
-    // Explicitly compile patterns / regexes with memory caps.
-    if operator.uses_pattern() {
+    // Explicitly compile patterns / regexes with memory caps (AiSmartMatch uses plain English).
+    if target != ConditionTarget::AiSmartMatch && operator.uses_pattern() {
         compile_match_pattern(&value).map_err(|e| format!("Invalid pattern: {e}"))?;
     } else if operator == Operator::MatchesRegex {
         RegexBuilder::new(&value)

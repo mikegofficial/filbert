@@ -40,6 +40,7 @@ cargo build --release --workspace --locked
 install -Dm755 target/release/filbert %{buildroot}%{_bindir}/filbert
 install -Dm755 target/release/filbert-daemon %{buildroot}%{_bindir}/filbert-daemon
 install -Dm755 target/release/filbert-mcp %{buildroot}%{_bindir}/filbert-mcp
+install -Dm755 target/release/filbert-ai-worker %{buildroot}%{_bindir}/filbert-ai-worker
 install -Dm644 data/io.github.mikegofficial.Filbert.desktop %{buildroot}%{_datadir}/applications/io.github.mikegofficial.Filbert.desktop
 install -Dm644 data/icons/hicolor/scalable/apps/io.github.mikegofficial.Filbert.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.mikegofficial.Filbert.svg
 install -Dm644 data/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.png %{buildroot}%{_datadir}/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.png
@@ -59,6 +60,7 @@ sed -i 's|%h/.local/bin/filbert-daemon|%{_bindir}/filbert-daemon|g' %{buildroot}
 %{_bindir}/filbert
 %{_bindir}/filbert-daemon
 %{_bindir}/filbert-mcp
+%{_bindir}/filbert-ai-worker
 %{_datadir}/applications/io.github.mikegofficial.Filbert.desktop
 %{_datadir}/icons/hicolor/scalable/apps/io.github.mikegofficial.Filbert.svg
 %{_datadir}/icons/hicolor/128x128/apps/io.github.mikegofficial.Filbert.png

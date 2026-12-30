@@ -87,14 +87,7 @@ impl SharedState {
 
     fn status(&self) -> DaemonStatus {
         let watched_folders = self.config.folders.iter().filter(|f| f.enabled).count();
-        let active_rules = self
-            .config
-            .folders
-            .iter()
-            .filter(|f| f.enabled)
-            .flat_map(|f| f.rules.iter())
-            .filter(|r| r.enabled)
-            .count();
+        let active_rules = self.config.active_rules_count();
         DaemonStatus {
             running: true,
             pid: std::process::id(),
@@ -106,6 +99,51 @@ impl SharedState {
             total_actions_session: self.total_actions_session,
         }
     }
+}
+
+fn merge_sweep_deltas(
+    guard: &mut SharedState,
+    local_state: AppState,
+    reports: &[FolderRunReport],
+    touched_paths: &[PathBuf],
+) {
+    for (fid, val) in local_state.folder_counters {
+        let entry = guard.state.folder_counters.entry(fid).or_insert(0);
+        if val > *entry {
+            *entry = val;
+        }
+    }
+    for (rid, delta) in local_state.rule_match_counts {
+        *guard.state.rule_match_counts.entry(rid).or_insert(0) += delta;
+    }
+    for (key, ts) in local_state.file_last_matched {
+        match guard.state.file_last_matched.get(&key) {
+            Some(prev) if *prev >= ts => {}
+            _ => {
+                guard.state.file_last_matched.insert(key, ts);
+            }
+        }
+    }
+    for (k, entry) in local_state.ai_classification_cache {
+        guard.state.store_ai_cache(k, entry);
+    }
+    if !local_state.activity.is_empty() {
+        let max_entries = guard.config.settings.max_activity_entries;
+        let mut merged = local_state.activity;
+        merged.append(&mut guard.state.activity);
+        if merged.len() > max_entries {
+            merged.truncate(max_entries);
+        }
+        guard.state.activity = merged;
+    }
+    for r in reports {
+        guard.total_actions_session += r.actions_executed as u64;
+    }
+    for p in touched_paths {
+        guard.recent_actions.insert(p.clone(), Instant::now());
+    }
+    guard.last_sweep_at = Some(Timestamp::now());
+    guard.save_state();
 }
 
 /// Run folder rules outside `shared` lock (serialized by `sweep_gate`), merging state deltas back atomically.
@@ -158,6 +196,7 @@ fn execute_folder_sweep(
                 folder_counters: guard.state.folder_counters.clone(),
                 rule_match_counts: HashMap::new(),
                 file_last_matched: guard.state.file_last_matched.clone(),
+                ai_classification_cache: guard.state.ai_classification_cache.clone(),
                 app_sweep: Default::default(),
             };
             (
@@ -177,41 +216,14 @@ fn execute_folder_sweep(
             enforce_settle,
         );
 
-        // Merge deltas back into `shared`.
+        let touched = if report.matched_files > 0 {
+            vec![folder.path.clone()]
+        } else {
+            Vec::new()
+        };
         {
             let mut guard = ctx.shared.lock().unwrap();
-            for (fid, val) in local_state.folder_counters {
-                let entry = guard.state.folder_counters.entry(fid).or_insert(0);
-                if val > *entry {
-                    *entry = val;
-                }
-            }
-            for (rid, delta) in local_state.rule_match_counts {
-                *guard.state.rule_match_counts.entry(rid).or_insert(0) += delta;
-            }
-            for (key, ts) in local_state.file_last_matched {
-                match guard.state.file_last_matched.get(&key) {
-                    Some(prev) if *prev >= ts => {}
-                    _ => {
-                        guard.state.file_last_matched.insert(key, ts);
-                    }
-                }
-            }
-            if !local_state.activity.is_empty() {
-                let max_entries = guard.config.settings.max_activity_entries;
-                let mut merged = local_state.activity;
-                merged.append(&mut guard.state.activity);
-                if merged.len() > max_entries {
-                    merged.truncate(max_entries);
-                }
-                guard.state.activity = merged;
-            }
-            guard.total_actions_session += report.actions_executed as u64;
-            if report.matched_files > 0 {
-                guard.recent_actions.insert(folder.path, Instant::now());
-            }
-            guard.last_sweep_at = Some(Timestamp::now());
-            guard.save_state();
+            merge_sweep_deltas(&mut guard, local_state, std::slice::from_ref(&report), &touched);
         }
 
         reports.push(report);
@@ -223,6 +235,44 @@ fn execute_folder_sweep(
     }
 
     reports
+}
+
+/// Run a single top-level automation across all folders in its scope immediately.
+fn execute_single_rule(ctx: &DaemonContext, rule_id: &str) -> Result<Vec<FolderRunReport>, String> {
+    let _gate = ctx.sweep_gate.lock().unwrap();
+    let (rule, config_snap, trash_snap, mut local_state) = {
+        let guard = ctx.shared.lock().unwrap();
+        let Some(rule) = guard
+            .config
+            .automations
+            .iter()
+            .find(|r| r.id == rule_id)
+            .cloned()
+        else {
+            return Err("Automation not found.".into());
+        };
+        let local = AppState {
+            activity: Vec::new(),
+            folder_counters: guard.state.folder_counters.clone(),
+            rule_match_counts: HashMap::new(),
+            file_last_matched: guard.state.file_last_matched.clone(),
+            ai_classification_cache: guard.state.ai_classification_cache.clone(),
+            app_sweep: Default::default(),
+        };
+        (rule, guard.config.clone(), guard.trash.clone(), local)
+    };
+
+    let reports = filbert_core::engine::run_single_rule(&rule, &config_snap, &mut local_state, &trash_snap);
+    let touched: Vec<PathBuf> = config_snap
+        .folders_for_rule(&rule)
+        .into_iter()
+        .map(|f| f.path.clone())
+        .collect();
+    {
+        let mut guard = ctx.shared.lock().unwrap();
+        merge_sweep_deltas(&mut guard, local_state, &reports, &touched);
+    }
+    Ok(reports)
 }
 
 /// Run periodic maintenance (folder sweeps, XDG Trash policy, App Sweep baseline) without
@@ -704,6 +754,10 @@ fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
             let reports = execute_folder_sweep(ctx, folder_id.as_deref(), false);
             IpcResponse::RunReports(reports)
         }
+        IpcRequest::RunRule { rule_id } => match execute_single_rule(ctx, &rule_id) {
+            Ok(reports) => IpcResponse::RunReports(reports),
+            Err(message) => IpcResponse::Error { message },
+        },
         IpcRequest::PreviewFolder { folder_id } => {
             let snap = {
                 let guard = ctx.shared.lock().unwrap();

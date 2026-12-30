@@ -322,7 +322,6 @@ pub fn open_ai_assist_dialog(
         let win_ref = win.clone();
         let parent_ref = parent.clone();
         let fpath = folder_path.clone();
-        let fname = folder_name.clone();
         let in_flight = Rc::clone(&in_flight);
         let stack = main_stack.clone();
         let spinner = review_spinner.clone();
@@ -387,8 +386,7 @@ pub fn open_ai_assist_dialog(
             let on_add2 = Rc::clone(&on_add_rule);
             let win2 = win_ref.clone();
             let parent2 = parent_ref.clone();
-            let fpath2 = fpath.clone();
-            let fname2 = fname.clone();
+            let ctrl2 = Rc::clone(&ctrl);
 
             glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
                 Ok(Ok(proposals)) => {
@@ -403,10 +401,9 @@ pub fn open_ai_assist_dialog(
                     render_proposals_list(
                         &win2,
                         &parent2,
+                        Rc::clone(&ctrl2),
                         &list_box2,
                         proposals,
-                        &fpath2,
-                        &fname2,
                         Rc::clone(&on_add2),
                     );
                     glib::ControlFlow::Break
@@ -1061,10 +1058,9 @@ fn build_explainer_page(
 fn render_proposals_list(
     dlg_win: &adw::Window,
     parent_win: &adw::ApplicationWindow,
+    ctrl: Rc<AppController>,
     host: &gtk4::Box,
     proposals: Vec<SanitizedProposal>,
-    folder_path: &std::path::Path,
-    folder_name: &str,
     on_add_rule: Rc<dyn Fn(Rule)>,
 ) {
     clear_box(host);
@@ -1170,9 +1166,8 @@ fn render_proposals_list(
 
         {
             let pwin = parent_win.clone();
+            let ctrl_c = Rc::clone(&ctrl);
             let rule_clone = prop.rule.clone();
-            let fpath = folder_path.to_path_buf();
-            let fname = folder_name.to_string();
             let on_add = Rc::clone(&on_add_rule);
             let add_btn_ref = add_btn.clone();
             edit_btn.connect_clicked(move |_| {
@@ -1180,10 +1175,10 @@ fn render_proposals_list(
                 let add_btn_ref2 = add_btn_ref.clone();
                 open_rule_editor(
                     &pwin,
+                    Rc::clone(&ctrl_c),
                     rule_clone.clone(),
-                    fpath.clone(),
-                    fname.clone(),
                     true,
+                    false,
                     move |saved| {
                         on_add2(saved);
                         add_btn_ref2.set_label("Added");

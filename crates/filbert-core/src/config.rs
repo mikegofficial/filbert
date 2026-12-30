@@ -3,12 +3,37 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: &'static [ThemePreference] = &[Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
     pub settings: GeneralSettings,
+    /// Watched folder registry (paths, labels, enabled state).
     pub folders: Vec<FolderWatch>,
+    /// Top-level ordered automations (global priority, evaluated top-to-bottom).
+    #[serde(default)]
+    pub automations: Vec<Rule>,
     pub trash: TrashConfig,
     pub app_sweep: AppSweepConfig,
     pub ai: AiSettings,
@@ -17,23 +42,131 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let mut folders = Vec::new();
+        let mut default_scope = RuleScope::AllWatched;
         if let Some(downloads) = dirs::download_dir() {
+            let dl_id = Uuid::new_v4().to_string();
+            default_scope = RuleScope::Folders {
+                folder_ids: vec![dl_id.clone()],
+            };
             folders.push(FolderWatch {
-                id: Uuid::new_v4().to_string(),
+                id: dl_id,
                 name: "Downloads".to_string(),
                 path: downloads,
                 enabled: true,
-                rules: default_starter_rules(),
+                rules: Vec::new(),
             });
         }
+        let mut automations = default_starter_rules();
+        for rule in &mut automations {
+            rule.scope = default_scope.clone();
+        }
         Self {
-            version: 1,
+            version: 2,
             settings: GeneralSettings::default(),
             folders,
+            automations,
             trash: TrashConfig::default(),
             app_sweep: AppSweepConfig::default(),
             ai: AiSettings::default(),
         }
+    }
+}
+
+impl Config {
+    /// Losslessly migrate legacy v1 configs (where rules were nested inside `folders[].rules`)
+    /// into the v2 top-level rule-first `automations` list. Returns `true` if any migration
+    /// was performed.
+    pub fn migrate_v1_to_v2(&mut self) -> bool {
+        let has_legacy_rules = self.folders.iter().any(|f| !f.rules.is_empty());
+        if self.version >= 2 && !has_legacy_rules {
+            return false;
+        }
+        if has_legacy_rules {
+            for folder in &mut self.folders {
+                let fid = folder.id.clone();
+                let mut legacy = std::mem::take(&mut folder.rules);
+                for rule in &mut legacy {
+                    rule.scope = RuleScope::Folders {
+                        folder_ids: vec![fid.clone()],
+                    };
+                }
+                self.automations.extend(legacy);
+            }
+        }
+        self.version = 2;
+        true
+    }
+
+    /// Return automations applicable to `folder_id` in global top-to-bottom priority order.
+    pub fn rules_for_folder(&self, folder_id: &str) -> Vec<&Rule> {
+        self.automations
+            .iter()
+            .filter(|r| r.scope.includes_folder(folder_id))
+            .collect()
+    }
+
+    /// Resolve all watched folders targeted by `rule`.
+    pub fn folders_for_rule(&self, rule: &Rule) -> Vec<&FolderWatch> {
+        match &rule.scope {
+            RuleScope::AllWatched => self.folders.iter().collect(),
+            RuleScope::Folders { folder_ids } => self
+                .folders
+                .iter()
+                .filter(|f| folder_ids.iter().any(|id| id == &f.id))
+                .collect(),
+        }
+    }
+
+    /// Return the default scope for newly created automations (prefers Downloads if present).
+    pub fn default_scope(&self) -> RuleScope {
+        if let Some(dl) = self
+            .folders
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("Downloads"))
+            .or_else(|| self.folders.first())
+        {
+            RuleScope::Folders {
+                folder_ids: vec![dl.id.clone()],
+            }
+        } else {
+            RuleScope::AllWatched
+        }
+    }
+
+    /// Find an existing watched folder matching `path` or register a new one, returning its ID.
+    pub fn ensure_folder_watched(&mut self, path: PathBuf) -> String {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(existing) = self.folders.iter().find(|f| {
+            f.path == path || std::fs::canonicalize(&f.path).ok().as_ref() == Some(&canon)
+        }) {
+            return existing.id.clone();
+        }
+        let fw = FolderWatch::new(path);
+        let id = fw.id.clone();
+        self.folders.push(fw);
+        id
+    }
+
+    /// Number of enabled top-level automations that target at least one enabled folder.
+    pub fn active_rules_count(&self) -> usize {
+        self.automations
+            .iter()
+            .filter(|r| {
+                r.enabled
+                    && self
+                        .folders_for_rule(r)
+                        .iter()
+                        .any(|f| f.enabled)
+            })
+            .count()
+    }
+
+    /// Number of enabled watched folders that have at least one enabled automation.
+    pub fn active_watched_folders_count(&self) -> usize {
+        self.folders
+            .iter()
+            .filter(|f| f.enabled && self.rules_for_folder(&f.id).iter().any(|r| r.enabled))
+            .count()
     }
 }
 
@@ -115,6 +248,9 @@ impl Default for AiSettings {
 #[serde(default)]
 pub struct GeneralSettings {
     pub paused: bool,
+    /// UI color scheme preference (`system`, `light`, `dark`).
+    #[serde(default)]
+    pub theme: ThemePreference,
     /// Interval in seconds between periodic age/size/trash sweeps.
     pub sweep_interval_secs: u64,
     /// Debounce delay in milliseconds after an inotify event before evaluating.
@@ -133,6 +269,7 @@ impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             paused: false,
+            theme: ThemePreference::System,
             sweep_interval_secs: 60,
             debounce_ms: 800,
             notifications_enabled: true,
@@ -157,7 +294,8 @@ pub struct FolderWatch {
     pub path: PathBuf,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    /// Legacy v1 nested rules (migrated into `Config::automations` on load).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
 }
 
@@ -178,6 +316,40 @@ impl FolderWatch {
     }
 }
 
+/// Which watched folder(s) a top-level automation applies to.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum RuleScope {
+    /// Applies to every enabled watched folder.
+    #[default]
+    AllWatched,
+    /// Applies to specific watched folder IDs.
+    Folders {
+        #[serde(default)]
+        folder_ids: Vec<String>,
+    },
+}
+
+impl RuleScope {
+    pub fn includes_folder(&self, folder_id: &str) -> bool {
+        match self {
+            Self::AllWatched => true,
+            Self::Folders { folder_ids } => folder_ids.iter().any(|id| id == folder_id),
+        }
+    }
+
+    pub fn is_all_watched(&self) -> bool {
+        matches!(self, Self::AllWatched)
+    }
+
+    pub fn folder_ids(&self) -> &[String] {
+        match self {
+            Self::AllWatched => &[],
+            Self::Folders { folder_ids } => folder_ids,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleOrigin {
@@ -192,6 +364,9 @@ pub struct Rule {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Which watched folder(s) this automation monitors.
+    #[serde(default)]
+    pub scope: RuleScope,
     pub root_group: ConditionGroup,
     #[serde(default)]
     pub actions: Vec<Action>,
@@ -207,6 +382,11 @@ pub struct Rule {
     /// Set to true once the user has explicitly confirmed enabling an AI-proposed rule.
     #[serde(default)]
     pub ai_confirmed: bool,
+    /// Explicit per-rule opt-in allowing `AI Smart Match` conditions to use a configured
+    /// cloud provider (with PII-scrubbed text/metadata only — never raw images).
+    /// Defaults to `false` (local Ollama / localhost only).
+    #[serde(default)]
+    pub ai_smart_match_allow_cloud: bool,
 }
 
 impl Rule {
@@ -215,17 +395,42 @@ impl Rule {
             id: Uuid::new_v4().to_string(),
             name: name.into(),
             enabled: true,
+            scope: RuleScope::AllWatched,
             root_group: ConditionGroup::default(),
             actions: Vec::new(),
             description: String::new(),
             max_subfolder_depth: default_max_depth(),
             origin: RuleOrigin::User,
             ai_confirmed: false,
+            ai_smart_match_allow_cloud: false,
         }
     }
 
     pub fn has_trash_action(&self) -> bool {
         self.actions.iter().any(|a| matches!(a, Action::MoveToTrash))
+    }
+
+    pub fn uses_ai_smart_match(&self) -> bool {
+        group_uses_ai_smart_match(&self.root_group)
+    }
+
+    /// Format a compact human-readable label for this rule's folder scope.
+    pub fn scope_label(&self, folders: &[FolderWatch]) -> String {
+        match &self.scope {
+            RuleScope::AllWatched => "All folders".into(),
+            RuleScope::Folders { folder_ids } => {
+                let names: Vec<&str> = folder_ids
+                    .iter()
+                    .filter_map(|id| folders.iter().find(|f| &f.id == id).map(|f| f.name.as_str()))
+                    .collect();
+                match names.len() {
+                    0 => "No folder selected".into(),
+                    1 => names[0].to_string(),
+                    2 => format!("{} + {}", names[0], names[1]),
+                    n => format!("{} + {} more", names[0], n - 1),
+                }
+            }
+        }
     }
 
     /// Validate a rule and return user-friendly error messages (used for UI highlighting).
@@ -286,6 +491,13 @@ pub struct RuleValidationError {
     pub message: String,
 }
 
+fn group_uses_ai_smart_match(group: &ConditionGroup) -> bool {
+    group.items.iter().any(|item| match item {
+        ConditionNode::Leaf(c) => c.target == ConditionTarget::AiSmartMatch,
+        ConditionNode::Group(sub) => group_uses_ai_smart_match(sub),
+    })
+}
+
 fn validate_group(group: &ConditionGroup, path: &str, errors: &mut Vec<RuleValidationError>) {
     if group.items.is_empty() {
         errors.push(RuleValidationError {
@@ -304,6 +516,19 @@ fn validate_group(group: &ConditionGroup, path: &str, errors: &mut Vec<RuleValid
                         location: format!("cond:{child_path}"),
                         message: "Shell script command cannot be empty.".into(),
                     });
+                } else if matches!(cond.target, ConditionTarget::AiSmartMatch) {
+                    let trimmed = cond.value.trim();
+                    if trimmed.is_empty() {
+                        errors.push(RuleValidationError {
+                            location: format!("cond:{child_path}"),
+                            message: "Describe what AI Smart Match should look for.".into(),
+                        });
+                    } else if trimmed.chars().count() > 280 {
+                        errors.push(RuleValidationError {
+                            location: format!("cond:{child_path}"),
+                            message: "AI Smart Match description must be 280 characters or fewer.".into(),
+                        });
+                    }
                 } else if matches!(
                     cond.operator,
                     Operator::Matches
@@ -538,7 +763,9 @@ pub enum ConditionTarget {
     Tags,
     Comment,
     SourceUrl,
+    PdfMetadata,
     Contents,
+    AiSmartMatch,
     IsHidden,
     IsLocked,
     IsDirectory,
@@ -560,7 +787,9 @@ impl ConditionTarget {
         Self::Tags,
         Self::Comment,
         Self::SourceUrl,
+        Self::PdfMetadata,
         Self::Contents,
+        Self::AiSmartMatch,
         Self::IsHidden,
         Self::IsLocked,
         Self::IsDirectory,
@@ -582,7 +811,9 @@ impl ConditionTarget {
             Self::Tags => "Tags",
             Self::Comment => "Comment",
             Self::SourceUrl => "Source URL",
+            Self::PdfMetadata => "PDF Info",
             Self::Contents => "Contents",
+            Self::AiSmartMatch => "AI Smart Match",
             Self::IsHidden => "Is Hidden",
             Self::IsLocked => "Is Locked (Read-Only)",
             Self::IsDirectory => "Is Folder",
@@ -610,6 +841,13 @@ impl ConditionTarget {
                 Operator::IsBlank,
                 Operator::IsNotBlank,
             ],
+            Self::PdfMetadata => &[
+                Operator::Contains,
+                Operator::DoesNotContain,
+                Operator::MatchesRegex,
+                Operator::IsBlank,
+                Operator::IsNotBlank,
+            ],
             Self::Tags => &[
                 Operator::Contains,
                 Operator::DoesNotContain,
@@ -625,6 +863,7 @@ impl ConditionTarget {
                 Operator::DoesNotContainMatch,
                 Operator::MatchesRegex,
             ],
+            Self::AiSmartMatch => &[Operator::Matches, Operator::DoesNotMatch],
             Self::Kind => &[Operator::Is, Operator::IsNot],
             Self::Size | Self::SubfileCount => &[
                 Operator::GreaterThan,
@@ -731,6 +970,17 @@ impl Operator {
             Self::ExitsZero => "succeeds (exit 0)",
             Self::ExitsNonZero => "fails (non-zero)",
         }
+    }
+
+    pub fn label_for_target(self, target: ConditionTarget) -> &'static str {
+        if target == ConditionTarget::AiSmartMatch {
+            return match self {
+                Self::Matches => "looks like",
+                Self::DoesNotMatch => "does not look like",
+                other => other.label(),
+            };
+        }
+        self.label()
     }
 
     pub fn needs_value(self) -> bool {
@@ -1187,6 +1437,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                 root_group: ConditionGroup::new(
                     MatchMode::Any,
                     vec![
@@ -1224,6 +1476,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![ConditionNode::Leaf(Condition::new(
@@ -1256,6 +1510,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![
@@ -1305,6 +1561,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![
@@ -1369,6 +1627,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                     max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                     root_group: ConditionGroup::new(
                         MatchMode::All,
                         vec![
@@ -1403,6 +1663,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![ConditionNode::Leaf(Condition::new(
@@ -1427,6 +1689,8 @@ pub fn builtin_templates() -> Vec<RuleTemplate> {
                 max_subfolder_depth: 2,
                 origin: RuleOrigin::User,
                 ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
                 root_group: ConditionGroup::new(
                     MatchMode::All,
                     vec![

@@ -1,0 +1,20 @@
+[package]
+name = "filbert-ai-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "Isolated AI HTTP client, Secret Service helper, and Smart Match classification worker for Filbert"
+
+[[bin]]
+name = "filbert-ai-worker"
+path = "src/main.rs"
+
+[dependencies]
+filbert-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+dbus-secret-service.workspace = true
+zeroize.workspace = true

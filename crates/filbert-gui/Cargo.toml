@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 filbert-core.workspace = true
+filbert-ai-worker.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
 serde.workspace = true
@@ -20,6 +21,4 @@ serde_json.workspace = true
 jiff.workspace = true
 dirs.workspace = true
 uuid.workspace = true
-ureq.workspace = true
-dbus-secret-service.workspace = true
 zeroize.workspace = true

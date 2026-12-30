@@ -421,6 +421,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "filbert-ai-worker"
+version = "0.1.0"
+dependencies = [
+ "dbus-secret-service",
+ "filbert-core",
+ "serde",
+ "serde_json",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
 name = "filbert-core"
 version = "0.1.0"
 dependencies = [
@@ -458,15 +470,14 @@ dependencies = [
 name = "filbert-gui"
 version = "0.1.0"
 dependencies = [
- "dbus-secret-service",
  "dirs",
+ "filbert-ai-worker",
  "filbert-core",
  "gtk4",
  "jiff",
  "libadwaita",
  "serde",
  "serde_json",
- "ureq",
  "uuid",
  "zeroize",
 ]

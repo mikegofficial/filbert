@@ -1,13 +1,20 @@
-use filbert_core::appsweep::{scan_app_leftovers, trash_leftovers, AppSweepCleanReport, AppSweepScanResult};
-use filbert_core::engine::{preview_folder, run_folder, FolderPreview, FolderRunReport};
+use filbert_core::appsweep::{
+    scan_app_leftovers, trash_leftovers, AppSweepCleanReport, AppSweepScanResult,
+};
+use filbert_core::engine::{
+    evaluate_rule_with_ai, preview_folder, preview_rule_across_scope, run_folder, run_single_rule,
+    AiEvalContext, EvaluationResult, FolderPreview, FolderRunReport, RuleScopePreview,
+};
 use filbert_core::ipc::{send_request, DaemonStatus, IpcRequest, IpcResponse};
+use filbert_core::metadata::FileMetadata;
 use filbert_core::store::{ActivityEntry, ActivityStatus, AppState, StorePaths};
 use filbert_core::trash::{empty_trash, scan_trash, sweep_trash, TrashPaths, TrashReport, TrashStats};
 use filbert_core::undo::{apply_undo, UndoReport};
-use filbert_core::{AiProviderKind, Config};
+use filbert_core::{AiProviderKind, Config, Rule, ThemePreference};
+use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 use zeroize::Zeroizing;
@@ -49,13 +56,22 @@ impl AppController {
         }
     }
 
+    pub fn apply_theme(&self) {
+        let pref = self.config.borrow().settings.theme;
+        let sm = adw::StyleManager::default();
+        match pref {
+            ThemePreference::System => sm.set_color_scheme(adw::ColorScheme::Default),
+            ThemePreference::Light => sm.set_color_scheme(adw::ColorScheme::ForceLight),
+            ThemePreference::Dark => sm.set_color_scheme(adw::ColorScheme::ForceDark),
+        }
+    }
+
     pub fn save_config(&self) {
         let cfg = self.config.borrow();
         if let Err(e) = self.paths.save_config(&cfg) {
             eprintln!("filbert: failed to save config: {e}");
         }
         drop(cfg);
-        // Notify running daemon to reload immediately.
         let _ = send_request(&self.paths.socket_path, &IpcRequest::ReloadConfig);
     }
 
@@ -84,7 +100,6 @@ impl AppController {
     }
 
     pub fn start_daemon(&self) -> Result<(), String> {
-        // Prefer systemd --user unit when installed.
         if let Ok(out) = Command::new("systemctl")
             .args(["--user", "start", "filbert.service"])
             .output()
@@ -93,7 +108,6 @@ impl AppController {
                 return Ok(());
             }
         }
-        // Fallback: look for filbert-daemon next to current executable or on PATH.
         let daemon_bin = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("filbert-daemon")))
@@ -141,7 +155,6 @@ impl AppController {
             self.reload_state();
             return reps;
         }
-        // Fallback: run directly in-process when daemon isn't running.
         self.reload_state();
         let cfg = self.config.borrow().clone();
         let mut st = self.state.borrow_mut();
@@ -163,12 +176,70 @@ impl AppController {
         reports
     }
 
+    pub fn run_rule(&self, rule_id: &str) -> Vec<FolderRunReport> {
+        if let Ok(IpcResponse::RunReports(reps)) = send_request(
+            &self.paths.socket_path,
+            &IpcRequest::RunRule {
+                rule_id: rule_id.to_string(),
+            },
+        ) {
+            self.reload_state();
+            return reps;
+        }
+        self.reload_state();
+        let cfg = self.config.borrow().clone();
+        let Some(rule) = cfg.automations.iter().find(|r| r.id == rule_id).cloned() else {
+            return Vec::new();
+        };
+        let mut st = self.state.borrow_mut();
+        let reports = run_single_rule(&rule, &cfg, &mut st, &self.trash);
+        drop(st);
+        self.save_state();
+        reports
+    }
+
+    pub fn preview_rule_scope(&self, rule: &Rule) -> RuleScopePreview {
+        let cfg = self.config.borrow();
+        let st = self.state.borrow();
+        preview_rule_across_scope(rule, &cfg, &st, 100)
+    }
+
+    #[allow(dead_code)]
     pub fn preview_folder(&self, folder_id: &str) -> Option<FolderPreview> {
         self.reload_state();
         let cfg = self.config.borrow();
         let st = self.state.borrow();
         let folder = cfg.folders.iter().find(|f| f.id == folder_id)?;
         Some(preview_folder(folder, &cfg, &st))
+    }
+
+    /// Evaluate a single rule on `file_path` with live AI worker execution enabled,
+    /// persisting any newly computed AI Smart Match verdict to `state.json`.
+    pub fn test_rule_live_with_ai(&self, rule: &Rule, file_path: &Path) -> Option<EvaluationResult> {
+        let meta = FileMetadata::from_path(file_path).ok()?;
+        let ai_settings = self.config.borrow().ai.clone();
+        let mut st = self.state.borrow_mut();
+        let last_matched = st.last_matched_for(file_path);
+        let mut text_cache = None;
+        let eval = {
+            let mut ai_ctx = AiEvalContext {
+                ai_settings: &ai_settings,
+                state: &mut st,
+                allow_cloud: rule.ai_smart_match_allow_cloud,
+                spawn_worker: true,
+            };
+            evaluate_rule_with_ai(
+                rule,
+                &meta,
+                last_matched,
+                &mut text_cache,
+                false,
+                Some(&mut ai_ctx),
+            )
+        };
+        drop(st);
+        self.save_state();
+        Some(eval)
     }
 
     pub fn get_activity(&self, limit: usize) -> Vec<ActivityEntry> {

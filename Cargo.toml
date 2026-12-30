@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/filbert-core",
+    "crates/filbert-ai-worker",
     "crates/filbert-daemon",
     "crates/filbert-gui",
     "crates/filbert-mcp",
@@ -35,6 +36,7 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 dbus-secret-service = { version = "4.2", default-features = false, features = ["crypto-rust"] }
 zeroize = "1.8"
 filbert-core = { path = "crates/filbert-core" }
+filbert-ai-worker = { path = "crates/filbert-ai-worker" }
 
 [profile.release]
 opt-level = 3

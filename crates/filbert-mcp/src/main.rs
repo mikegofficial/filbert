@@ -18,7 +18,7 @@ use filbert_core::ai_privacy::{
     parse_and_sanitize_rules, redact_filename, sanitize_display_text, SanitizedProposal,
     MAX_AI_RESPONSE_BYTES,
 };
-use filbert_core::config::RuleOrigin;
+use filbert_core::config::{RuleOrigin, RuleScope};
 use filbert_core::ipc::{send_request, IpcRequest, IpcResponse};
 use filbert_core::store::StorePaths;
 use serde_json::{json, Value};
@@ -294,6 +294,15 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "list_automations",
+            "description": "List top-level Filbert automations in global priority order with redacted scope labels and action summaries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "get_activity",
             "description": "Return recent Filbert activity entries with filenames and paths privacy-redacted.",
             "inputSchema": {
@@ -316,6 +325,7 @@ fn call_tool(name: &str, args: &Value, paths: &StorePaths) -> Value {
     match name {
         "get_status" => tool_get_status(paths),
         "list_folders" => tool_list_folders(paths),
+        "list_automations" => tool_list_automations(paths),
         "get_folder_summary" => tool_get_folder_summary(args, paths),
         "get_rule_schema" => tool_ok(json!({
             "system_prompt": build_system_prompt(),
@@ -343,13 +353,7 @@ fn tool_get_status(paths: &StorePaths) -> Value {
         Err(_) => {
             let cfg = paths.load_config();
             let watched_folders = cfg.folders.iter().filter(|f| f.enabled).count();
-            let active_rules = cfg
-                .folders
-                .iter()
-                .filter(|f| f.enabled)
-                .flat_map(|f| f.rules.iter())
-                .filter(|r| r.enabled)
-                .count();
+            let active_rules = cfg.active_rules_count();
             tool_ok(json!({
                 "running": false,
                 "paused": cfg.settings.paused,
@@ -367,16 +371,57 @@ fn tool_list_folders(paths: &StorePaths) -> Value {
         .folders
         .iter()
         .map(|f| {
+            let scoped = cfg.rules_for_folder(&f.id);
             json!({
                 "folder_id": f.id,
                 "label": generic_folder_label(&f.path),
                 "enabled": f.enabled,
-                "rule_count": f.rules.len(),
-                "active_rule_count": f.rules.iter().filter(|r| r.enabled).count(),
+                "rule_count": scoped.len(),
+                "active_rule_count": scoped.iter().filter(|r| r.enabled).count(),
             })
         })
         .collect();
     tool_ok(json!({ "folders": folders }))
+}
+
+fn tool_list_automations(paths: &StorePaths) -> Value {
+    let cfg = paths.load_config();
+    let automations: Vec<Value> = cfg
+        .automations
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let scope_labels: Vec<String> = match &r.scope {
+                RuleScope::AllWatched => vec!["All watched folders".into()],
+                RuleScope::Folders { folder_ids } => folder_ids
+                    .iter()
+                    .filter_map(|id| {
+                        cfg.folders
+                            .iter()
+                            .find(|f| &f.id == id)
+                            .map(|f| generic_folder_label(&f.path))
+                    })
+                    .collect(),
+            };
+            let action_summaries: Vec<String> = r
+                .actions
+                .iter()
+                .map(|a| a.kind_name().to_string())
+                .collect();
+            json!({
+                "priority": idx + 1,
+                "rule_id": r.id,
+                "name": sanitize_display_text(&r.name, 80),
+                "enabled": r.enabled,
+                "origin": r.origin,
+                "uses_ai_smart_match": r.uses_ai_smart_match(),
+                "scope_labels": scope_labels,
+                "condition_count": r.root_group.items.len(),
+                "action_kinds": action_summaries,
+            })
+        })
+        .collect();
+    tool_ok(json!({ "automations": automations }))
 }
 
 fn tool_get_folder_summary(args: &Value, paths: &StorePaths) -> Value {
@@ -484,16 +529,20 @@ fn tool_stage_rule(args: &Value, paths: &StorePaths) -> Value {
     };
     let mut prop = sanitized.remove(0);
 
-    // Defense-in-depth: always stage disabled & marked as AI-originated for human review.
+    // Defense-in-depth: always stage disabled, scoped to the target folder, and local-only for AI Smart Match.
     prop.rule.enabled = false;
     prop.rule.origin = RuleOrigin::Ai;
     prop.rule.ai_confirmed = false;
+    prop.rule.ai_smart_match_allow_cloud = false;
+    prop.rule.scope = RuleScope::Folders {
+        folder_ids: vec![folder_id.to_string()],
+    };
 
     let rule_id = prop.rule.id.clone();
     let rule_name = prop.rule.name.clone();
     let summary = proposal_to_summary_json(&prop);
 
-    cfg.folders[folder_idx].rules.push(prop.rule);
+    cfg.automations.push(prop.rule);
     if let Err(e) = paths.save_config(&cfg) {
         return tool_err(format!("Failed saving config: {e}"));
     }
@@ -510,7 +559,7 @@ fn tool_stage_rule(args: &Value, paths: &StorePaths) -> Value {
         "rule_name": rule_name,
         "daemon_notified": daemon_notified,
         "proposal": summary,
-        "message": "Rule staged DISABLED in Filbert. Open the Filbert desktop app to review and enable it."
+        "message": "Automation staged DISABLED in Filbert. Open the Filbert desktop app to review and enable it."
     }))
 }
 
@@ -632,6 +681,7 @@ mod tests {
         let folder_id = folder.id.clone();
         let cfg = Config {
             folders: vec![folder],
+            automations: Vec::new(),
             ..Default::default()
         };
         paths.save_config(&cfg).unwrap();
@@ -765,9 +815,9 @@ mod tests {
             }),
         );
         assert_eq!(bad["isError"], true);
-        assert!(paths.load_config().folders[0].rules.is_empty());
+        assert!(paths.load_config().automations.is_empty());
 
-        // Safe proposal is saved DISABLED with origin = Ai.
+        // Safe proposal is saved DISABLED in v2 top-level automations with origin = Ai.
         let good = call_tool_json(
             &paths,
             "stage_rule",
@@ -800,10 +850,21 @@ mod tests {
         assert_eq!(good["structuredContent"]["proposal"]["dry_run_matches"], 2);
 
         let saved_cfg = paths.load_config();
-        assert_eq!(saved_cfg.folders[0].rules.len(), 1);
-        let saved_rule = &saved_cfg.folders[0].rules[0];
+        assert_eq!(saved_cfg.automations.len(), 1);
+        let saved_rule = &saved_cfg.automations[0];
         assert!(!saved_rule.enabled);
         assert_eq!(saved_rule.origin, RuleOrigin::Ai);
         assert!(!saved_rule.ai_confirmed);
+        assert!(!saved_rule.ai_smart_match_allow_cloud);
+        assert_eq!(
+            saved_rule.scope,
+            RuleScope::Folders {
+                folder_ids: vec![folder_id.clone()]
+            }
+        );
+
+        let listed = call_tool_json(&paths, "list_automations", json!({}));
+        assert_eq!(listed["isError"], false);
+        assert_eq!(listed["structuredContent"]["automations"].as_array().unwrap().len(), 1);
     }
 }

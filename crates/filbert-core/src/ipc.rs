@@ -30,6 +30,7 @@ pub enum IpcRequest {
     SetPaused { paused: bool },
     ReloadConfig,
     RunNow { folder_id: Option<String> },
+    RunRule { rule_id: String },
     PreviewFolder { folder_id: String },
     ScanTrash,
     RunTrashSweep { dry_run: bool },

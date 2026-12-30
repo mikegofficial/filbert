@@ -1,11 +1,16 @@
 use crate::actions::{execute_actions, ActionExecContext};
+use crate::ai_privacy::redact_filename;
 use crate::config::{
-    Condition, ConditionGroup, ConditionNode, ConditionTarget, Config, FolderWatch, MatchMode,
-    Operator, Rule,
+    AiProviderKind, AiSettings, Condition, ConditionGroup, ConditionNode, ConditionTarget, Config,
+    FolderWatch, MatchMode, Operator, Rule,
 };
-use crate::metadata::FileMetadata;
+use crate::fingerprint::{
+    ai_cache_key, extract_origin_domain, scrub_document_text, SmartMatchRequest,
+    SmartMatchResponse,
+};
+use crate::metadata::{run_command_with_stdin_timeout, FileKind, FileMetadata};
 use crate::pattern::{match_pattern, matches_glob};
-use crate::store::{ActivityEntry, ActivityStatus, AppState};
+use crate::store::{ActivityEntry, ActivityStatus, AiClassificationEntry, AppState};
 use crate::trash::TrashPaths;
 use jiff::civil::Date as CivilDate;
 use jiff::tz::TimeZone;
@@ -56,6 +61,15 @@ pub struct FolderPreview {
     pub skipped_ignored_count: usize,
 }
 
+/// Summary preview of a single automation across all folders in its `RuleScope`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleScopePreview {
+    pub folder_count: usize,
+    pub scanned_files: usize,
+    pub matched_files: Vec<(String, PathBuf)>,
+    pub ai_pending_files: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluationResult {
     pub matched: bool,
@@ -73,6 +87,30 @@ pub struct FolderRunReport {
     pub errors: usize,
     #[serde(default)]
     pub settling_files: usize,
+}
+
+/// Optional runtime evaluation context for `ConditionTarget::AiSmartMatch`.
+/// When `spawn_worker` is `true`, cache misses invoke the isolated `filbert-ai-worker` binary
+/// and persist verdicts into `state.ai_classification_cache` (keeping `filbert-core` and
+/// `filbert-daemon` 100% network-free and keyring-free).
+pub struct AiEvalContext<'a> {
+    pub ai_settings: &'a AiSettings,
+    pub state: &'a mut AppState,
+    pub allow_cloud: bool,
+    pub spawn_worker: bool,
+}
+
+#[derive(Serialize)]
+struct WorkerInputPayload<'a> {
+    request: &'a SmartMatchRequest,
+    settings: &'a AiSettings,
+}
+
+#[derive(Deserialize)]
+struct WorkerOutputPayload {
+    ok: bool,
+    response: Option<SmartMatchResponse>,
+    error: Option<String>,
 }
 
 /// Evaluate a single rule against `meta`, returning condition traces and extracted captures.
@@ -94,6 +132,18 @@ pub fn evaluate_rule_safe(
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
 ) -> EvaluationResult {
+    evaluate_rule_with_ai(rule, meta, last_matched, text_cache, allow_shell, None)
+}
+
+/// Full rule evaluator supporting optional cached / worker-backed `AI Smart Match`.
+pub fn evaluate_rule_with_ai(
+    rule: &Rule,
+    meta: &FileMetadata,
+    last_matched: Option<Timestamp>,
+    text_cache: &mut Option<Option<String>>,
+    allow_shell: bool,
+    mut ai_ctx: Option<&mut AiEvalContext<'_>>,
+) -> EvaluationResult {
     let mut captures = HashMap::new();
     let mut traces = Vec::new();
     let matched = eval_group(
@@ -102,6 +152,7 @@ pub fn evaluate_rule_safe(
         last_matched,
         text_cache,
         allow_shell,
+        &mut ai_ctx,
         &mut captures,
         &mut traces,
     );
@@ -112,34 +163,77 @@ pub fn evaluate_rule_safe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_group(
     group: &ConditionGroup,
     meta: &FileMetadata,
     last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
+    ai_ctx: &mut Option<&mut AiEvalContext<'_>>,
     captures: &mut HashMap<String, String>,
     traces: &mut Vec<ConditionTrace>,
 ) -> bool {
     if group.items.is_empty() {
         return false;
     }
-    let mut results = Vec::with_capacity(group.items.len());
-    for node in &group.items {
+
+    // For MatchMode::All, evaluate cheap metadata/filename conditions before spawning
+    // an AI Smart Match worker so non-matching files never trigger an LLM call.
+    let mut results = vec![false; group.items.len()];
+    let mut cheap_failed = false;
+
+    // Pass 1: non-AI items first when in All mode; otherwise evaluate in exact order.
+    let defer_ai = group.mode == MatchMode::All
+        && group
+            .items
+            .iter()
+            .any(|n| matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::AiSmartMatch));
+
+    let indices: Vec<usize> = if defer_ai {
+        let mut order: Vec<usize> = (0..group.items.len())
+            .filter(|&i| !matches!(&group.items[i], ConditionNode::Leaf(c) if c.target == ConditionTarget::AiSmartMatch))
+            .collect();
+        order.extend(
+            (0..group.items.len())
+                .filter(|&i| matches!(&group.items[i], ConditionNode::Leaf(c) if c.target == ConditionTarget::AiSmartMatch)),
+        );
+        order
+    } else {
+        (0..group.items.len()).collect()
+    };
+
+    for idx in indices {
+        let node = &group.items[idx];
         let mut local_caps = HashMap::new();
         let ok = match node {
             ConditionNode::Leaf(cond) => {
-                let tr = eval_condition(
-                    cond,
-                    meta,
-                    last_matched,
-                    text_cache,
-                    allow_shell,
-                    &mut local_caps,
-                );
-                let ok = tr.matched;
-                traces.push(tr);
-                ok
+                if defer_ai && cheap_failed && cond.target == ConditionTarget::AiSmartMatch {
+                    let tr = ConditionTrace {
+                        description: format_condition_description(cond),
+                        matched: false,
+                        actual: "(skipped — earlier condition did not match)".into(),
+                        error: None,
+                    };
+                    traces.push(tr);
+                    false
+                } else {
+                    let tr = eval_condition(
+                        cond,
+                        meta,
+                        last_matched,
+                        text_cache,
+                        allow_shell,
+                        ai_ctx,
+                        &mut local_caps,
+                    );
+                    let ok = tr.matched;
+                    traces.push(tr);
+                    if !ok && cond.target != ConditionTarget::AiSmartMatch {
+                        cheap_failed = true;
+                    }
+                    ok
+                }
             }
             ConditionNode::Group(sub) => {
                 let mut sub_traces = Vec::new();
@@ -149,23 +243,35 @@ fn eval_group(
                     last_matched,
                     text_cache,
                     allow_shell,
+                    ai_ctx,
                     &mut local_caps,
                     &mut sub_traces,
                 );
                 traces.push(ConditionTrace {
-                    description: format!("{} of nested group ({} items)", sub.mode.label(), sub.items.len()),
+                    description: format!(
+                        "{} of nested group ({} items)",
+                        sub.mode.label(),
+                        sub.items.len()
+                    ),
                     matched: ok,
-                    actual: if ok { "group matched".into() } else { "group did not match".into() },
+                    actual: if ok {
+                        "group matched".into()
+                    } else {
+                        "group did not match".into()
+                    },
                     error: None,
                 });
                 traces.extend(sub_traces);
+                if !ok {
+                    cheap_failed = true;
+                }
                 ok
             }
         };
         if ok && group.mode != MatchMode::None {
             captures.extend(local_caps);
         }
-        results.push(ok);
+        results[idx] = ok;
     }
 
     match group.mode {
@@ -176,8 +282,9 @@ fn eval_group(
 }
 
 fn format_condition_description(cond: &Condition) -> String {
+    let op_label = cond.operator.label_for_target(cond.target);
     if !cond.operator.needs_value() {
-        return format!("{} {}", cond.target.label(), cond.operator.label());
+        return format!("{} {op_label}", cond.target.label());
     }
     match cond.target {
         ConditionTarget::Kind => {
@@ -187,12 +294,11 @@ fn format_condition_description(cond: &Condition) -> String {
                 .find(|k| k.key() == want || k.label().eq_ignore_ascii_case(&want))
                 .map(|k| k.label())
                 .unwrap_or(cond.value.trim());
-            format!("{} {} {label}", cond.target.label(), cond.operator.label())
+            format!("{} {op_label} {label}", cond.target.label())
         }
         ConditionTarget::Size => format!(
-            "{} {} {} {}",
+            "{} {op_label} {} {}",
             cond.target.label(),
-            cond.operator.label(),
             cond.value.trim(),
             cond.size_unit.label()
         ),
@@ -206,25 +312,18 @@ fn format_condition_description(cond: &Condition) -> String {
             ) =>
         {
             format!(
-                "{} {} {} {}",
+                "{} {op_label} {} {}",
                 cond.target.label(),
-                cond.operator.label(),
                 cond.value.trim(),
                 cond.time_unit.label()
             )
         }
         ConditionTarget::SubfileCount => format!(
-            "{} {} {}",
+            "{} {op_label} {}",
             cond.target.label(),
-            cond.operator.label(),
             cond.value.trim()
         ),
-        _ => format!(
-            "{} {} \"{}\"",
-            cond.target.label(),
-            cond.operator.label(),
-            cond.value
-        ),
+        _ => format!("{} {op_label} \"{}\"", cond.target.label(), cond.value),
     }
 }
 
@@ -234,6 +333,7 @@ fn eval_condition(
     last_matched: Option<Timestamp>,
     text_cache: &mut Option<Option<String>>,
     allow_shell: bool,
+    ai_ctx: &mut Option<&mut AiEvalContext<'_>>,
     captures: &mut HashMap<String, String>,
 ) -> ConditionTrace {
     let desc = format_condition_description(cond);
@@ -279,6 +379,37 @@ fn eval_condition(
             false,
             captures,
         ),
+        ConditionTarget::PdfMetadata => {
+            if meta.kind != FileKind::Pdf {
+                return ConditionTrace {
+                    description: desc,
+                    matched: false,
+                    actual: "(not a PDF)".into(),
+                    error: None,
+                };
+            }
+            let summary = meta
+                .read_pdf_info()
+                .map(|pi| pi.searchable_summary())
+                .unwrap_or_default();
+            if summary.is_empty() && !matches!(cond.operator, Operator::IsBlank | Operator::IsNotBlank)
+            {
+                return ConditionTrace {
+                    description: desc,
+                    matched: false,
+                    actual: "(no PDF metadata — install poppler-utils)".into(),
+                    error: None,
+                };
+            }
+            eval_string_condition(
+                &summary,
+                cond.operator,
+                &cond.value,
+                cond.case_sensitive,
+                false,
+                captures,
+            )
+        }
         ConditionTarget::Kind => {
             let actual = meta.kind.key();
             let want = cond.value.trim().to_lowercase();
@@ -340,6 +471,9 @@ fn eval_condition(
                 false,
                 captures,
             )
+        }
+        ConditionTarget::AiSmartMatch => {
+            eval_ai_smart_match(cond, meta, text_cache, ai_ctx)
         }
         ConditionTarget::Size => {
             let Ok(num) = cond.value.trim().parse::<f64>() else {
@@ -622,11 +756,302 @@ fn contains_cmp(haystack: &str, needle: &str, case_sensitive: bool) -> bool {
     }
 }
 
+fn eval_ai_smart_match(
+    cond: &Condition,
+    meta: &FileMetadata,
+    text_cache: &mut Option<Option<String>>,
+    ai_ctx: &mut Option<&mut AiEvalContext<'_>>,
+) -> (bool, String, Option<String>) {
+    let prompt = cond.value.trim();
+    if prompt.is_empty() {
+        return (
+            false,
+            "(empty description)".into(),
+            Some("Enter a short description of what to match".into()),
+        );
+    }
+
+    let Some(ctx) = ai_ctx.as_deref_mut() else {
+        return (
+            false,
+            "(AI Smart Match — evaluated when testing or running)".into(),
+            None,
+        );
+    };
+
+    let Some(file_sha) = meta.sha256_hex() else {
+        return (false, "(cannot hash directory or file)".into(), None);
+    };
+
+    let provider_tag = if ctx.allow_cloud {
+        format!("{:?}:{}", ctx.ai_settings.provider, active_model_tag(ctx.ai_settings))
+    } else {
+        format!(
+            "local:{:?}:{}",
+            if ctx.ai_settings.provider.is_cloud() {
+                AiProviderKind::Ollama
+            } else {
+                ctx.ai_settings.provider
+            },
+            if ctx.ai_settings.provider == AiProviderKind::OpenAiLocal {
+                ctx.ai_settings.local_openai_model.as_str()
+            } else {
+                ctx.ai_settings.ollama_model.as_str()
+            }
+        )
+    };
+
+    let cache_key = ai_cache_key(&file_sha, prompt, ctx.allow_cloud, &provider_tag);
+    if let Some(hit) = ctx.state.lookup_ai_cache(&cache_key) {
+        let matched = match cond.operator {
+            Operator::DoesNotMatch => !hit.matched,
+            _ => hit.matched,
+        };
+        let label = format!(
+            "{} ({:.0}% · {}, cached)",
+            hit.reason,
+            (hit.confidence * 100.0).clamp(0.0, 100.0),
+            hit.provider_label
+        );
+        return (matched, label, None);
+    }
+
+    if !ctx.spawn_worker {
+        return (
+            false,
+            "(not cached yet — run or click Test AI to classify)".into(),
+            None,
+        );
+    }
+
+    // Populate scrubbed text preview (never failing on image-only PDFs).
+    if text_cache.is_none() {
+        *text_cache = Some(meta.read_text_preview());
+    }
+    let scrubbed_text = text_cache
+        .as_ref()
+        .and_then(|o| o.as_deref())
+        .map(scrub_document_text)
+        .unwrap_or_default();
+
+    let pdf_metadata_summary = meta
+        .read_pdf_info()
+        .map(|pi| pi.searchable_summary())
+        .unwrap_or_default();
+    let origin_domain = extract_origin_domain(&meta.source_url).unwrap_or_default();
+
+    // Local Ollama vision ONLY: render temporary page-1 PNG when PDF text is sparse and cloud is off.
+    let mut _png_guard = None;
+    let local_page1_png_path = if !ctx.allow_cloud
+        && meta.kind == FileKind::Pdf
+        && scrubbed_text.len() < 80
+        && !ctx.ai_settings.provider.is_cloud()
+    {
+        if let Ok(guard) = meta.render_pdf_page1_png(120) {
+            let p = guard.path.to_string_lossy().to_string();
+            _png_guard = Some(guard);
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let req = SmartMatchRequest {
+        prompt: prompt.to_string(),
+        allow_cloud: ctx.allow_cloud,
+        file_kind: meta.kind.label().to_string(),
+        file_extension: meta.extension.to_lowercase(),
+        filename_shape: redact_filename(&meta.full_name),
+        origin_domain,
+        pdf_metadata_summary,
+        scrubbed_text,
+        local_page1_png_path,
+    };
+
+    match invoke_ai_worker(&req, ctx.ai_settings) {
+        Ok(resp) => {
+            ctx.state.store_ai_cache(
+                cache_key,
+                AiClassificationEntry {
+                    matched: resp.matched,
+                    confidence: resp.confidence,
+                    reason: resp.reason.clone(),
+                    provider_label: resp.provider_label.clone(),
+                    classified_at: Timestamp::now(),
+                },
+            );
+            let matched = match cond.operator {
+                Operator::DoesNotMatch => !resp.matched,
+                _ => resp.matched,
+            };
+            let label = format!(
+                "{} ({:.0}% · {})",
+                resp.reason,
+                (resp.confidence * 100.0).clamp(0.0, 100.0),
+                resp.provider_label
+            );
+            (matched, label, None)
+        }
+        Err(err) => (false, "(AI classification unavailable)".into(), Some(err)),
+    }
+}
+
+fn active_model_tag(s: &AiSettings) -> &str {
+    match s.provider {
+        AiProviderKind::Gemini => &s.gemini_model,
+        AiProviderKind::Anthropic => &s.anthropic_model,
+        AiProviderKind::Ollama => &s.ollama_model,
+        AiProviderKind::OpenAiLocal => &s.local_openai_model,
+    }
+}
+
+fn resolve_ai_worker_binary() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("filbert-ai-worker");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("filbert-ai-worker")
+}
+
+fn invoke_ai_worker(
+    request: &SmartMatchRequest,
+    settings: &AiSettings,
+) -> Result<SmartMatchResponse, String> {
+    let payload = serde_json::to_vec(&WorkerInputPayload { request, settings })
+        .map_err(|e| format!("Failed to encode AI worker request: {e}"))?;
+    let bin = resolve_ai_worker_binary();
+    let cmd = Command::new(&bin);
+    let out = run_command_with_stdin_timeout(
+        cmd,
+        &payload,
+        std::time::Duration::from_secs(30),
+        128 * 1024,
+    )
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "filbert-ai-worker helper not installed (run ./install.sh)".into()
+        } else {
+            format!("AI worker failed: {e}")
+        }
+    })?;
+
+    let parsed: WorkerOutputPayload = serde_json::from_slice(&out.stdout).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            "AI worker returned an invalid response".into()
+        } else {
+            stderr
+        }
+    })?;
+
+    if parsed.ok {
+        parsed
+            .response
+            .ok_or_else(|| "AI worker returned empty classification".into())
+    } else {
+        Err(parsed
+            .error
+            .unwrap_or_else(|| "AI classification failed".into()))
+    }
+}
+
 pub fn is_globally_ignored(path: &Path, ignore_patterns: &[String]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
     ignore_patterns.iter().any(|g| matches_glob(g, name))
+}
+
+/// Resolve rules targeting `folder` in global v2 priority order, falling back gracefully
+/// to legacy `folder.rules` if a caller constructed an unmigrated v1 fixture.
+pub fn effective_rules_for_folder<'a>(folder: &'a FolderWatch, config: &'a Config) -> Vec<&'a Rule> {
+    let mut rules = config.rules_for_folder(&folder.id);
+    if !folder.rules.is_empty() {
+        for legacy in &folder.rules {
+            if !rules.iter().any(|r| r.id == legacy.id) {
+                rules.push(legacy);
+            }
+        }
+    }
+    rules
+}
+
+/// Preview a single automation across every watched folder in its `RuleScope`.
+/// Uses cached AI verdicts without spawning external workers (instant for live typing).
+pub fn preview_rule_across_scope(
+    rule: &Rule,
+    config: &Config,
+    state: &AppState,
+    max_files_per_folder: usize,
+) -> RuleScopePreview {
+    let folders = config.folders_for_rule(rule);
+    let mut scanned_files = 0usize;
+    let mut matched_files = Vec::new();
+    let mut ai_pending_files = 0usize;
+    let mut state_clone = state.clone();
+
+    for folder in &folders {
+        if !folder.path.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&folder.path) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        paths.sort();
+
+        for p in paths.into_iter().take(max_files_per_folder) {
+            if is_globally_ignored(&p, &config.settings.ignore_patterns) {
+                continue;
+            }
+            let Ok(meta) = FileMetadata::from_path(&p) else {
+                continue;
+            };
+            scanned_files += 1;
+            let last_matched = state_clone.last_matched_for(&p);
+            let mut text_cache = None;
+            let mut ai_ctx = AiEvalContext {
+                ai_settings: &config.ai,
+                state: &mut state_clone,
+                allow_cloud: rule.ai_smart_match_allow_cloud,
+                spawn_worker: false,
+            };
+            let eval = evaluate_rule_with_ai(
+                rule,
+                &meta,
+                last_matched,
+                &mut text_cache,
+                false,
+                Some(&mut ai_ctx),
+            );
+            if eval.matched {
+                matched_files.push((folder.name.clone(), p));
+            } else if eval
+                .traces
+                .iter()
+                .any(|t| t.actual.contains("not cached yet"))
+            {
+                ai_pending_files += 1;
+            }
+        }
+    }
+
+    RuleScopePreview {
+        folder_count: folders.len(),
+        scanned_files,
+        matched_files,
+        ai_pending_files,
+    }
 }
 
 /// Dry-run preview of every entry in a watched folder against all its rules.
@@ -638,6 +1063,8 @@ pub fn preview_folder(
     let mut files = Vec::new();
     let mut matched_count = 0usize;
     let mut skipped_ignored_count = 0usize;
+    let rules = effective_rules_for_folder(folder, config);
+    let mut state_clone = state.clone();
 
     if let Ok(entries) = fs::read_dir(&folder.path) {
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
@@ -651,14 +1078,27 @@ pub fn preview_folder(
             let Ok(meta) = FileMetadata::from_path(&p) else {
                 continue;
             };
-            let last_matched = state.last_matched_for(&p);
+            let last_matched = state_clone.last_matched_for(&p);
             let mut text_cache = None;
             let mut traces = Vec::new();
             let mut matched_rule = None;
             let mut ignored = false;
 
-            for rule in &folder.rules {
-                let eval = evaluate_rule(rule, &meta, last_matched, &mut text_cache);
+            for rule in &rules {
+                let mut ai_ctx = AiEvalContext {
+                    ai_settings: &config.ai,
+                    state: &mut state_clone,
+                    allow_cloud: rule.ai_smart_match_allow_cloud,
+                    spawn_worker: false,
+                };
+                let eval = evaluate_rule_with_ai(
+                    rule,
+                    &meta,
+                    last_matched,
+                    &mut text_cache,
+                    true,
+                    Some(&mut ai_ctx),
+                );
                 let summaries: Vec<String> = rule.actions.iter().map(|a| a.summary()).collect();
                 let is_match = rule.enabled && eval.matched && matched_rule.is_none() && !ignored;
                 traces.push(RuleTrace {
@@ -709,7 +1149,6 @@ pub fn preview_folder(
     }
 }
 
-/// Execute all enabled rules for a single watched folder, updating `state` with activity & undo info.
 /// Execute all enabled rules for a single watched folder immediately (used by `RunNow` and CLI `--once`).
 pub fn run_folder(
     folder: &FolderWatch,
@@ -718,6 +1157,26 @@ pub fn run_folder(
     trash: &TrashPaths,
 ) -> FolderRunReport {
     run_folder_settled(folder, config, state, trash, false)
+}
+
+/// Execute a single top-level automation across every folder in its scope immediately.
+pub fn run_single_rule(
+    rule: &Rule,
+    config: &Config,
+    state: &mut AppState,
+    trash: &TrashPaths,
+) -> Vec<FolderRunReport> {
+    let mut single_cfg = config.clone();
+    let mut active_rule = rule.clone();
+    active_rule.enabled = true;
+    single_cfg.automations = vec![active_rule];
+    let mut reports = Vec::new();
+    for folder in config.folders_for_rule(rule) {
+        if folder.path.is_dir() {
+            reports.push(run_folder_settled(folder, &single_cfg, state, trash, false));
+        }
+    }
+    reports
 }
 
 /// Execute all enabled rules for a watched folder, optionally deferring files whose `mtime`
@@ -835,8 +1294,9 @@ fn process_single_path(
     };
 
     let mut current_path = initial_path.to_path_buf();
+    let rules = effective_rules_for_folder(folder, config);
 
-    for rule in &folder.rules {
+    for rule in rules {
         if !rule.enabled || rule.actions.is_empty() {
             continue;
         }
@@ -845,7 +1305,22 @@ fn process_single_path(
         };
         let last_matched = state.last_matched_for(&current_path);
         let mut text_cache = None;
-        let eval = evaluate_rule(rule, &meta, last_matched, &mut text_cache);
+        let eval = {
+            let mut ai_ctx = AiEvalContext {
+                ai_settings: &config.ai,
+                state,
+                allow_cloud: rule.ai_smart_match_allow_cloud,
+                spawn_worker: true,
+            };
+            evaluate_rule_with_ai(
+                rule,
+                &meta,
+                last_matched,
+                &mut text_cache,
+                true,
+                Some(&mut ai_ctx),
+            )
+        };
         if !eval.matched {
             continue;
         }
@@ -955,6 +1430,8 @@ mod tests {
             max_subfolder_depth: 2,
             origin: crate::config::RuleOrigin::User,
             ai_confirmed: false,
+            ai_smart_match_allow_cloud: false,
+            scope: crate::config::RuleScope::AllWatched,
             root_group: ConditionGroup::new(
                 MatchMode::All,
                 vec![
@@ -1043,6 +1520,8 @@ mod tests {
             max_subfolder_depth: 1,
             origin: crate::config::RuleOrigin::User,
             ai_confirmed: false,
+            ai_smart_match_allow_cloud: false,
+            scope: crate::config::RuleScope::AllWatched,
             root_group: ConditionGroup::new(
                 MatchMode::All,
                 vec![ConditionNode::Leaf(Condition::with_time(
@@ -1093,6 +1572,8 @@ mod tests {
             max_subfolder_depth: 1,
             origin: crate::config::RuleOrigin::User,
             ai_confirmed: false,
+            ai_smart_match_allow_cloud: false,
+            scope: crate::config::RuleScope::AllWatched,
             root_group: ConditionGroup::new(
                 MatchMode::All,
                 vec![ConditionNode::Leaf(Condition::new(
@@ -1141,7 +1622,7 @@ mod tests {
         fs::write(&paths.config_file, bad_json).unwrap();
 
         let loaded = paths.load_config();
-        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.version, 2);
 
         let backups: Vec<_> = fs::read_dir(&paths.config_dir)
             .unwrap()
@@ -1316,5 +1797,243 @@ mod tests {
             err.contains("PDF") || err.contains("poppler"),
             "unexpected PDF diagnostic: {err}"
         );
+    }
+
+    #[test]
+    fn v1_config_migrates_losslessly_into_v2_rule_first_automations() {
+        use crate::config::RuleScope;
+        let tmp = tempdir().unwrap();
+        let store = crate::store::StorePaths::for_base(tmp.path());
+        store.ensure_dirs().unwrap();
+
+        let v1_json = r#"{
+            "version": 1,
+            "folders": [
+                {
+                    "id": "dl-id",
+                    "name": "Downloads",
+                    "path": "/tmp/dl",
+                    "enabled": true,
+                    "rules": [
+                        {
+                            "id": "r-ebay",
+                            "name": "Trash eBay Labels",
+                            "enabled": true,
+                            "root_group": { "id": "g1", "mode": "all", "items": [] },
+                            "actions": [{ "type": "move_to_trash" }]
+                        }
+                    ]
+                },
+                {
+                    "id": "desk-id",
+                    "name": "Desktop",
+                    "path": "/tmp/desk",
+                    "enabled": true,
+                    "rules": [
+                        {
+                            "id": "r-shot",
+                            "name": "Sort Screenshots",
+                            "enabled": false,
+                            "root_group": { "id": "g2", "mode": "all", "items": [] },
+                            "actions": [{ "type": "move_to_trash" }]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        fs::write(&store.config_file, v1_json).unwrap();
+
+        let cfg = store.load_config();
+        assert_eq!(cfg.version, 2);
+        assert_eq!(cfg.automations.len(), 2);
+        assert!(cfg.folders.iter().all(|f| f.rules.is_empty()));
+        assert_eq!(cfg.automations[0].id, "r-ebay");
+        assert_eq!(
+            cfg.automations[0].scope,
+            RuleScope::Folders {
+                folder_ids: vec!["dl-id".into()]
+            }
+        );
+        assert_eq!(cfg.automations[1].id, "r-shot");
+        assert_eq!(
+            cfg.automations[1].scope,
+            RuleScope::Folders {
+                folder_ids: vec!["desk-id".into()]
+            }
+        );
+        assert_eq!(cfg.rules_for_folder("dl-id").len(), 1);
+        assert_eq!(cfg.rules_for_folder("desk-id").len(), 1);
+    }
+
+    #[test]
+    fn multi_folder_rule_scope_runs_and_respects_global_priority() {
+        use crate::config::RuleScope;
+        let tmp = tempdir().unwrap();
+        let dl_dir = tmp.path().join("Downloads");
+        let desk_dir = tmp.path().join("Desktop");
+        let trash = TrashPaths::from_root(tmp.path().join("Trash"));
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&desk_dir).unwrap();
+        fs::write(dl_dir.join("label.pdf"), b"pdf1").unwrap();
+        fs::write(desk_dir.join("label2.pdf"), b"pdf2").unwrap();
+
+        let f1 = FolderWatch {
+            id: "f1".into(),
+            name: "Downloads".into(),
+            path: dl_dir.clone(),
+            enabled: true,
+            rules: vec![],
+        };
+        let f2 = FolderWatch {
+            id: "f2".into(),
+            name: "Desktop".into(),
+            path: desk_dir.clone(),
+            enabled: true,
+            rules: vec![],
+        };
+
+        let mut rule = Rule::new("Trash PDFs Everywhere");
+        rule.scope = RuleScope::Folders {
+            folder_ids: vec!["f1".into(), "f2".into()],
+        };
+        rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Kind,
+                Operator::Is,
+                "pdf",
+            ))],
+        );
+        rule.actions = vec![Action::MoveToTrash];
+
+        let mut cfg = Config::default();
+        cfg.settings.notifications_enabled = false;
+        cfg.folders = vec![f1, f2];
+        cfg.automations = vec![rule.clone()];
+
+        let mut state = AppState::default();
+        let preview = preview_rule_across_scope(&rule, &cfg, &state, 50);
+        assert_eq!(preview.folder_count, 2);
+        assert_eq!(preview.matched_files.len(), 2);
+
+        let reps = run_single_rule(&rule, &cfg, &mut state, &trash);
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps.iter().map(|r| r.actions_executed).sum::<usize>(), 2);
+        assert!(!dl_dir.join("label.pdf").exists());
+        assert!(!desk_dir.join("label2.pdf").exists());
+    }
+
+    #[test]
+    fn pdfinfo_parser_detects_4x6_shipping_label_and_producer() {
+        let sample = "\
+Title:          eBay Shipping Label
+Creator:        Pitney Bowes Shipping API
+Producer:       Pitney Bowes PDF Engine 2.4
+Pages:          1
+Page size:      288 x 432 pts
+";
+        let info = crate::metadata::PdfInfo::parse_pdfinfo_output(sample);
+        assert_eq!(info.pages, Some(1));
+        assert!(info.is_shipping_label_size());
+        let summary = info.searchable_summary();
+        assert!(summary.contains("Pitney Bowes"));
+        assert!(summary.contains("4x6 shipping label"));
+    }
+
+    #[test]
+    fn document_scrubber_strips_addresses_tracking_emails_and_amounts() {
+        let raw = "SHIP TO: John Doe\n1234 Oak Street Apt 4B\nAustin TX 78701-1234\n\
+                   USPS TRACKING #: 9400 1118 9922 3344 5566 77\n\
+                   Email: buyer@example.com Phone: (512) 555-0199 Total: $14.95\n\
+                   USPS GROUND ADVANTAGE Pitney Bowes";
+        let scrubbed = crate::fingerprint::scrub_document_text(raw);
+        assert!(!scrubbed.contains("1234 Oak Street"));
+        assert!(!scrubbed.contains("78701"));
+        assert!(!scrubbed.contains("9400"));
+        assert!(!scrubbed.contains("buyer@example.com"));
+        assert!(!scrubbed.contains("555-0199"));
+        assert!(!scrubbed.contains("$14.95"));
+        assert!(scrubbed.contains("USPS GROUND ADVANTAGE"));
+        assert!(scrubbed.contains("Pitney Bowes"));
+    }
+
+    #[test]
+    fn drop_example_fingerprinter_handles_image_only_pdf_with_local_ai_smart_match() {
+        use crate::config::RuleScope;
+        let tmp = tempdir().unwrap();
+        let pdf_path = tmp.path().join("e367dde0-label.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let ex = crate::fingerprint::inspect_example_file(&pdf_path).unwrap();
+        let draft = crate::fingerprint::synthesize_draft_from_goal_and_examples(
+            "Trash eBay labels older than 24 hours",
+            &[ex],
+            RuleScope::AllWatched,
+        );
+        assert!(!draft.rule.enabled, "draft rules must start disabled until confirmed");
+        assert!(!draft.rule.ai_smart_match_allow_cloud, "cloud AI Smart Match must default false");
+        assert!(draft.rule.has_trash_action());
+        assert!(draft.used_ai_smart_match);
+        // Should contain Kind=pdf, AiSmartMatch, and DateModified older than 24 hours.
+        assert_eq!(draft.rule.root_group.items.len(), 3);
+    }
+
+    #[test]
+    fn ai_smart_match_uses_sha256_cache_without_spawning_worker() {
+        let tmp = tempdir().unwrap();
+        let pdf_path = tmp.path().join("cached_label.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4 mock bytes").unwrap();
+        let meta = FileMetadata::from_path(&pdf_path).unwrap();
+        let sha = meta.sha256_hex().unwrap();
+
+        let mut cfg = Config::default();
+        cfg.ai.provider = AiProviderKind::Ollama;
+        cfg.ai.ollama_model = "gemma4:12b".into();
+
+        let mut state = AppState::default();
+        let key = ai_cache_key(&sha, "eBay shipping label", false, "local:Ollama:gemma4:12b");
+        state.store_ai_cache(
+            key,
+            AiClassificationEntry {
+                matched: true,
+                confidence: 0.96,
+                reason: "4x6 USPS Ground Advantage shipping label".into(),
+                provider_label: "Local • Ollama".into(),
+                classified_at: Timestamp::now(),
+            },
+        );
+
+        let mut rule = Rule::new("Trash eBay Labels");
+        rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::AiSmartMatch,
+                Operator::Matches,
+                "eBay shipping label",
+            ))],
+        );
+
+        let mut text_cache = None;
+        let mut ai_ctx = AiEvalContext {
+            ai_settings: &cfg.ai,
+            state: &mut state,
+            allow_cloud: false,
+            spawn_worker: false,
+        };
+        let eval = evaluate_rule_with_ai(&rule, &meta, None, &mut text_cache, false, Some(&mut ai_ctx));
+        assert!(eval.matched);
+        assert!(eval.traces[0].actual.contains("cached"));
+    }
+
+    #[test]
+    fn raw_pdf_fallback_detects_4x6_label_and_producer() {
+        let tmp = tempdir().unwrap();
+        let pdf_path = tmp.path().join("label.pdf");
+        let raw = b"%PDF-1.4\n1 0 obj\n<< /Type /Page /MediaBox [0 0 288 432] >>\nendobj\n2 0 obj\n<< /Producer (eBay Label Service 4.2) /Title (eBay USPS Label) >>\nendobj\n%%EOF\n";
+        fs::write(&pdf_path, raw).unwrap();
+        let info = crate::metadata::PdfInfo::parse_raw_pdf_fallback(&pdf_path).unwrap();
+        assert!(info.is_shipping_label_size());
+        assert_eq!(info.producer, "eBay Label Service 4.2");
+        assert_eq!(info.title, "eBay USPS Label");
     }
 }
