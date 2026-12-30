@@ -62,6 +62,7 @@ pub struct InspectorState {
     pub cached_scope_preview: Option<RuleScopePreview>,
     pub ai_test_busy: bool,
     pub ai_refine_busy: bool,
+    pub run_busy: bool,
 }
 
 impl Default for InspectorState {
@@ -77,6 +78,7 @@ impl Default for InspectorState {
             cached_scope_preview: None,
             ai_test_busy: false,
             ai_refine_busy: false,
+            run_busy: false,
         }
     }
 }
@@ -595,7 +597,8 @@ pub fn render_inspector_panel(
             }
         } else {
             ui.horizontal(|ui| {
-                if subtle_button(ui, "Run Now", p).clicked() {
+                let run_lbl = if state.run_busy { "Running…" } else { "Run Now" };
+                if subtle_button(ui, run_lbl, p).clicked() && !state.run_busy {
                     outcome = InspectorOutcome::RunRuleNow(rule.id.clone());
                 }
                 if icon_button(ui, Icon::Copy, 29.0, 14.0, "Duplicate automation", p).clicked() {

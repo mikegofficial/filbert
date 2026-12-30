@@ -96,9 +96,11 @@ pub struct FilbertApp {
     // Transient bottom toast
     toast: Option<(String, Instant)>,
 
-    // Async workers (Live AI test & Draft AI refinement)
+    // Async workers (Live AI test, Draft AI refinement, Run Now/All, daemon status poll)
     ai_test_rx: Option<mpsc::Receiver<Option<EvaluationResult>>>,
     ai_refine_rx: Option<mpsc::Receiver<Result<Vec<SanitizedProposal>, String>>>,
+    run_rx: Option<mpsc::Receiver<(bool, usize, usize)>>,
+    status_rx: Option<mpsc::Receiver<Option<DaemonStatus>>>,
 }
 
 impl FilbertApp {
@@ -142,6 +144,8 @@ impl FilbertApp {
             toast: None,
             ai_test_rx: None,
             ai_refine_rx: None,
+            run_rx: None,
+            status_rx: None,
         };
 
         if let Some(ex) = initial_example {
@@ -301,17 +305,38 @@ impl FilbertApp {
     }
 
     fn trigger_run_all(&mut self) {
+        if self.inspector.run_busy {
+            return;
+        }
+        self.inspector.run_busy = true;
+        self.show_toast("Running automations in background…");
         let fid = self.folder_filter.clone();
-        let reps = self.ctrl.run_now(fid.as_deref());
-        let acted: usize = reps.iter().map(|r| r.actions_executed).sum();
-        let scanned: usize = reps.iter().map(|r| r.scanned_files).sum();
-        self.cached_activity = self.ctrl.get_activity(200);
-        self.cached_trash = self.ctrl.scan_trash();
-        self.inspector.invalidate_preview();
-        self.show_toast(format!(
-            "Scanned {scanned} files — {acted} action{} run.",
-            if acted == 1 { "" } else { "s" }
-        ));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tmp = AppController::new();
+            let reps = tmp.run_now(fid.as_deref());
+            let acted: usize = reps.iter().map(|r| r.actions_executed).sum();
+            let scanned: usize = reps.iter().map(|r| r.scanned_files).sum();
+            let _ = tx.send((true, scanned, acted));
+        });
+        self.run_rx = Some(rx);
+    }
+
+    fn trigger_run_rule(&mut self, rid: String) {
+        if self.inspector.run_busy {
+            return;
+        }
+        self.inspector.run_busy = true;
+        self.show_toast("Running automation in background…");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tmp = AppController::new();
+            let reps = tmp.run_rule(&rid);
+            let acted: usize = reps.iter().map(|r| r.actions_executed).sum();
+            let scanned: usize = reps.iter().map(|r| r.scanned_files).sum();
+            let _ = tx.send((false, scanned, acted));
+        });
+        self.run_rx = Some(rx);
     }
 
     fn spawn_live_ai_test(&mut self, rule: Rule, file: PathBuf) {
@@ -374,10 +399,67 @@ impl FilbertApp {
     }
 
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
-        // Periodic daemon status poll (every 4s)
-        if self.last_daemon_poll.elapsed() >= Duration::from_secs(4) {
-            self.daemon_status = self.ctrl.daemon_status();
+        // Non-blocking periodic daemon status poll (every 4s on a background thread)
+        if let Some(ref rx) = self.status_rx {
+            match rx.try_recv() {
+                Ok(st) => {
+                    self.daemon_status = st;
+                    self.status_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.status_rx = None;
+                }
+            }
+        } else if self.last_daemon_poll.elapsed() >= Duration::from_secs(4) {
             self.last_daemon_poll = Instant::now();
+            let sock = self.ctrl.paths.socket_path.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let st = match filbert_core::ipc::send_request(
+                    &sock,
+                    &filbert_core::ipc::IpcRequest::GetStatus,
+                ) {
+                    Ok(filbert_core::ipc::IpcResponse::Status(s)) => Some(s),
+                    _ => None,
+                };
+                let _ = tx.send(st);
+            });
+            self.status_rx = Some(rx);
+        }
+
+        // Poll async Run Now / Run All worker
+        if let Some(ref rx) = self.run_rx {
+            match rx.try_recv() {
+                Ok((is_all, scanned, acted)) => {
+                    self.inspector.run_busy = false;
+                    self.run_rx = None;
+                    self.ctrl.reload_state();
+                    self.cached_activity = self.ctrl.get_activity(200);
+                    self.cached_trash = self.ctrl.scan_trash();
+                    self.inspector.invalidate_preview();
+                    if is_all {
+                        self.show_toast(format!(
+                            "Scanned {scanned} files — {acted} action{} run.",
+                            if acted == 1 { "" } else { "s" }
+                        ));
+                    } else {
+                        self.show_toast(format!(
+                            "Ran automation — {acted} file{} handled.",
+                            if acted == 1 { "" } else { "s" }
+                        ));
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.inspector.run_busy = false;
+                    self.run_rx = None;
+                }
+            }
         }
 
         // Poll Live AI Test worker
@@ -1239,9 +1321,14 @@ impl FilbertApp {
                 }
             }
 
-            // Right: Toast OR quiet drop hint + Run Now button
+            // Right: Toast OR quiet drop hint + Run All button
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if subtle_button(ui, "Run All", &p).clicked() {
+                let run_lbl = if self.inspector.run_busy {
+                    "Running…"
+                } else {
+                    "Run All"
+                };
+                if subtle_button(ui, run_lbl, &p).clicked() && !self.inspector.run_busy {
                     self.trigger_run_all();
                 }
                 ui.add_space(12.0);
@@ -1441,15 +1528,7 @@ impl eframe::App for FilbertApp {
                     self.spawn_refine_draft_with_ai();
                 }
                 InspectorOutcome::RunRuleNow(rid) => {
-                    let reps = self.ctrl.run_rule(&rid);
-                    let acted: usize = reps.iter().map(|r| r.actions_executed).sum();
-                    self.cached_activity = self.ctrl.get_activity(200);
-                    self.cached_trash = self.ctrl.scan_trash();
-                    self.inspector.invalidate_preview();
-                    self.show_toast(format!(
-                        "Ran automation — {acted} file{} handled.",
-                        if acted == 1 { "" } else { "s" }
-                    ));
+                    self.trigger_run_rule(rid);
                 }
                 InspectorOutcome::DuplicateRule(rid) => {
                     if let Some(pos) = self
