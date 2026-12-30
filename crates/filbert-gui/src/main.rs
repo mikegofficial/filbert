@@ -33,8 +33,9 @@ fn main() {
             .with_app_id(APP_ID)
             .with_title("Filbert")
             .with_icon(icons::filbert_window_icon())
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([860.0, 560.0])
+            .with_decorations(false)
+            .with_inner_size([1240.0, 760.0])
+            .with_min_inner_size([920.0, 580.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };

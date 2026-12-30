@@ -36,6 +36,7 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload || true
     systemctl --user enable --now filbert.service || true
+    systemctl --user restart filbert.service || true
 fi
 
 echo "==> Installed! Launch 'Filbert' from your app launcher or run: filbert"

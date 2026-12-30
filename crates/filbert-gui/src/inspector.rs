@@ -39,8 +39,6 @@ pub enum ActiveInlineEditor {
     None,
     Condition(usize),
     AddCondition,
-    Scope,
-    Action,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +139,8 @@ pub enum InspectorOutcome {
     EnableDraft,
     DiscardDraft,
     RefineDraftWithAi,
+    PickExampleFile,
+    ApplyQuickGoal(String),
     RunRuleNow(String),
     DuplicateRule(String),
     DeleteRule(String),
@@ -331,7 +331,7 @@ fn pluralize_kind_key(key: &str) -> String {
         .to_string()
 }
 
-/// Render the entire Right-Hand Inspector Panel (`Inspector` · `Preview` · `Advanced`).
+/// Render the entire Right-Hand Inspector Panel (`Build` · `Preview` · `Advanced`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_inspector_panel(
     ui: &mut Ui,
@@ -346,11 +346,16 @@ pub fn render_inspector_panel(
     let mut outcome = InspectorOutcome::None;
     let is_draft = draft_meta.is_some();
 
+    // Enforce strict inner panel width so no long filename or nested widget ever overflows!
+    let panel_inner_w = ui.available_width().max(260.0);
+    ui.set_max_width(panel_inner_w);
+
     state.ensure_preview_fresh(rule, ctrl);
 
-    // Top segmented pill switcher (Spotifast Queue / Inspector header style)
-    let avail_w = ui.available_width();
-    let capsule_rect = ui.allocate_exact_size(Vec2::new(avail_w, 32.0), egui::Sense::hover()).0;
+    // Top segmented pill switcher (`Build` · `Preview` · `Advanced`)
+    let capsule_rect = ui
+        .allocate_exact_size(Vec2::new(panel_inner_w, 32.0), egui::Sense::hover())
+        .0;
     ui.painter()
         .rect_filled(capsule_rect, CornerRadius::same(9), p.surface);
     ui.painter().rect_stroke(
@@ -365,7 +370,7 @@ pub fn render_inspector_panel(
         |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                if seg_tab_button(ui, "Inspector", state.tab == InspectorTab::Inspector, seg_w, p)
+                if seg_tab_button(ui, "Build", state.tab == InspectorTab::Inspector, seg_w, p)
                     .clicked()
                 {
                     state.tab = InspectorTab::Inspector;
@@ -384,7 +389,7 @@ pub fn render_inspector_panel(
         },
     );
 
-    ui.add_space(12.0);
+    ui.add_space(10.0);
 
     // Editable Automation Header (icon square + inline title + status line)
     ui.horizontal(|ui| {
@@ -401,27 +406,32 @@ pub fn render_inspector_panel(
             if is_draft { p.accent } else { p.text_primary },
         );
         ui.add_space(4.0);
+        let name_w = (panel_inner_w - 48.0).max(160.0);
         ui.vertical(|ui| {
+            ui.set_max_width(name_w);
             ui.spacing_mut().item_spacing.y = 2.0;
             let name_edit = egui::TextEdit::singleline(&mut rule.name)
                 .font(font_semibold(14.5))
                 .frame(egui::Frame::NONE)
-                .desired_width(ui.available_width())
-                .hint_text("Automation name…");
+                .desired_width(name_w)
+                .hint_text("Name this automation…");
             if ui.add(name_edit).changed() {
                 outcome = InspectorOutcome::ModifiedRule;
             }
             let status_txt = if is_draft {
-                "Draft — review before enabling".to_string()
+                "Draft — review and enable below".to_string()
             } else if rule.enabled {
                 format!("Active  ·  {}", rule.scope_label(folders))
             } else {
                 format!("Paused  ·  {}", rule.scope_label(folders))
             };
-            ui.label(
-                egui::RichText::new(status_txt)
-                    .font(font_regular(11.5))
-                    .color(if is_draft { p.accent } else { p.text_muted }),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(status_txt)
+                        .font(font_regular(11.5))
+                        .color(if is_draft { p.accent } else { p.text_muted }),
+                )
+                .truncate(),
             );
         });
     });
@@ -443,10 +453,14 @@ pub fn render_inspector_panel(
         .max_height(body_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let content_w = (panel_inner_w - 4.0).max(240.0);
+            ui.set_max_width(content_w);
+
             // Draft clues banner (if created from dropped example file(s))
+            // OR Quick Start strip when starting a blank new draft!
             if let Some((clues, explanation)) = draft_meta {
                 if !clues.is_empty() {
-                    section_heading(ui, "DETECTED CLUES", p);
+                    section_heading(ui, "DETECTED FROM EXAMPLE", p);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -467,29 +481,64 @@ pub fn render_inspector_panel(
                                 .color(p.text_muted),
                         );
                     }
-                    ui.add_space(7.0);
+                    ui.add_space(8.0);
                     draw_hairline(ui, p);
-                    ui.add_space(7.0);
+                    ui.add_space(8.0);
+                } else if rule.name == "New Automation" {
+                    section_heading(ui, "QUICK START", p);
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        if icon_subtle_button(ui, Icon::Paperclip, "Pick Example File…", p)
+                            .clicked()
+                        {
+                            outcome = InspectorOutcome::PickExampleFile;
+                        }
+                        if token_chip(ui, "Old eBay Labels", true, p).clicked() {
+                            outcome = InspectorOutcome::ApplyQuickGoal(
+                                "Trash old eBay shipping labels older than 24 hours".into(),
+                            );
+                        }
+                        if token_chip(ui, "Old Screenshots", false, p).clicked() {
+                            outcome = InspectorOutcome::ApplyQuickGoal(
+                                "Trash old screenshots older than 14 days".into(),
+                            );
+                        }
+                        if token_chip(ui, "PDF Invoices", false, p).clicked() {
+                            outcome = InspectorOutcome::ApplyQuickGoal(
+                                "Move PDF invoices to Documents/Invoices".into(),
+                            );
+                        }
+                    });
+                    ui.add_space(8.0);
+                    draw_hairline(ui, p);
+                    ui.add_space(8.0);
                 }
             }
 
             match state.tab {
                 InspectorTab::Inspector => {
-                    let step_out =
-                        render_vertical_timeline(ui, rule, folders, state, p);
+                    let step_out = render_plain_english_builder(
+                        ui,
+                        rule,
+                        folders,
+                        state,
+                        content_w,
+                        p,
+                    );
                     if !matches!(step_out, InspectorOutcome::None) {
                         outcome = step_out;
                     }
 
-                    ui.add_space(if is_draft { 10.0 } else { 14.0 });
+                    ui.add_space(12.0);
 
-                    let live_out = render_live_match_card(ui, rule, ctrl, state, p);
+                    let live_out = render_live_match_card(ui, rule, ctrl, state, content_w, p);
                     if !matches!(live_out, InspectorOutcome::None) {
                         outcome = live_out;
                     }
                 }
                 InspectorTab::Preview => {
-                    render_multi_folder_preview_tab(ui, rule, folders, state, p);
+                    render_multi_folder_preview_tab(ui, rule, folders, state, content_w, p);
                 }
                 InspectorTab::Advanced => {
                     let adv_out = render_advanced_tab(ui, rule, p);
@@ -566,290 +615,431 @@ pub fn render_inspector_panel(
     outcome
 }
 
-/// Connected vertical `When -> Scope -> Then` timeline (Option B signature layout with Studio Blue).
-fn render_vertical_timeline(
+/// Crystal-clear 3-step plain-English Rule Builder (zero cryptic chips, zero horizontal overflow).
+fn render_plain_english_builder(
     ui: &mut Ui,
     rule: &mut Rule,
     folders: &[FolderWatch],
     state: &mut InspectorState,
+    content_w: f32,
     p: &Palette,
 ) -> InspectorOutcome {
     let mut outcome = InspectorOutcome::None;
-    let mut node_centers: Vec<Pos2> = Vec::with_capacity(3);
+    let mut remove_idx: Option<usize> = None;
 
-    // Reserve space for the connector line by rendering 3 structured timeline rows,
-    // then painting vertical connector segments behind them cleanly using exact positions.
-    // Step 1: WHEN
-    let when_center = render_timeline_step(ui, Icon::FileText, "When", p, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-            let mut remove_idx: Option<usize> = None;
-
-            for (idx, node) in rule.root_group.items.iter().enumerate() {
-                match node {
-                    ConditionNode::Leaf(c) => {
-                        let txt = short_condition_phrase(c);
-                        let is_open = state.inline_editor == ActiveInlineEditor::Condition(idx);
-                        let is_ai = c.target == ConditionTarget::AiSmartMatch;
-                        if token_chip(ui, &txt, is_open || is_ai, p).clicked() {
-                            state.inline_editor = if is_open {
-                                ActiveInlineEditor::None
-                            } else {
-                                ActiveInlineEditor::Condition(idx)
-                            };
-                        }
-                    }
-                    ConditionNode::Group(g) => {
-                        let txt = format!(
-                            "{} of {} checks",
-                            g.mode.label().to_lowercase(),
-                            g.items.len()
-                        );
-                        if token_chip(ui, &txt, false, p).clicked() {
-                            state.tab = InspectorTab::Advanced;
-                        }
-                    }
-                }
+    // ------------------------------------------------------------------------
+    // STEP 1: MATCH THESE FILES (clean stacked plain-English condition rows)
+    // ------------------------------------------------------------------------
+    ui.horizontal(|ui| {
+        section_heading(ui, "1. MATCH THESE FILES", p);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new("Pick Example…")
+                            .font(font_medium(11.0))
+                            .color(p.accent),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Drop or pick a real file (like an eBay PDF) so Filbert builds conditions automatically")
+                .clicked()
+            {
+                outcome = InspectorOutcome::PickExampleFile;
             }
+        });
+    });
 
-            let add_open = state.inline_editor == ActiveInlineEditor::AddCondition;
-            if token_chip(ui, "+ Filter", add_open, p).clicked() {
-                state.inline_editor = if add_open {
+    ui.add_space(5.0);
+
+    let item_count = rule.root_group.items.len();
+    for idx in 0..item_count {
+        let is_open = state.inline_editor == ActiveInlineEditor::Condition(idx);
+        let (sentence, is_ai, is_group) = match &rule.root_group.items[idx] {
+            ConditionNode::Leaf(c) => (
+                plain_condition_sentence(c),
+                c.target == ConditionTarget::AiSmartMatch,
+                false,
+            ),
+            ConditionNode::Group(g) => (plain_group_sentence(g), false, true),
+        };
+
+        // Clickable full-width readable condition row
+        let row_h = 30.0;
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(Vec2::new(content_w, row_h), egui::Sense::click());
+        let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = row_resp.hovered();
+
+        let fill = if is_open {
+            p.surface_active
+        } else if hovered {
+            p.surface_hover
+        } else {
+            p.surface
+        };
+        let border = if is_open || is_ai {
+            Stroke::new(1.0, if is_open { p.accent } else { p.border_strong })
+        } else {
+            Stroke::new(1.0, p.border_subtle)
+        };
+        ui.painter().rect_filled(row_rect, CornerRadius::same(8), fill);
+        ui.painter()
+            .rect_stroke(row_rect, CornerRadius::same(8), border, StrokeKind::Inside);
+
+        let left_icon = if is_ai { Icon::Sparkles } else { Icon::Check };
+        let left_col = if is_ai || is_open { p.accent } else { p.text_muted };
+        draw_icon(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(row_rect.left() + 15.0, row_rect.center().y),
+                Vec2::splat(12.5),
+            ),
+            left_icon,
+            left_col,
+        );
+
+        let can_remove = item_count > 1;
+        let right_pad = if can_remove { 44.0 } else { 24.0 };
+        let text_max_w = (row_rect.width() - 30.0 - right_pad).max(100.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            sentence,
+            egui::TextFormat::simple(font_medium(12.0), p.text_primary),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(text_max_w);
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(
+            Pos2::new(
+                row_rect.left() + 29.0,
+                row_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            p.text_primary,
+        );
+
+        // Right-side chevron + optional remove X inside row
+        let mut clicked_remove = false;
+        let right_zone = Rect::from_min_max(
+            Pos2::new(row_rect.right() - right_pad, row_rect.top()),
+            Pos2::new(row_rect.right() - 4.0, row_rect.bottom()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right_zone), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if can_remove
+                    && icon_button(ui, Icon::X, 20.0, 10.5, "Remove condition", p).clicked()
+                {
+                    remove_idx = Some(idx);
+                    clicked_remove = true;
+                }
+                let chev = if is_group {
+                    Icon::ChevronRight
+                } else if is_open {
+                    Icon::ChevronUp
+                } else {
+                    Icon::ChevronDown
+                };
+                let (chev_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                draw_icon(
+                    ui.painter(),
+                    Rect::from_center_size(chev_rect.center(), Vec2::splat(11.0)),
+                    chev,
+                    p.text_muted,
+                );
+            });
+        });
+
+        if row_resp.clicked() && !clicked_remove {
+            if is_group {
+                state.tab = InspectorTab::Advanced;
+            } else {
+                state.inline_editor = if is_open {
                     ActiveInlineEditor::None
                 } else {
-                    ActiveInlineEditor::AddCondition
+                    ActiveInlineEditor::Condition(idx)
                 };
             }
+        }
 
-            // Inline Condition Editor (expands cleanly right below the chips)
-            if let ActiveInlineEditor::Condition(c_idx) = state.inline_editor {
-                let can_remove = rule.root_group.items.len() > 1;
-                if let Some(ConditionNode::Leaf(cond)) = rule.root_group.items.get_mut(c_idx) {
-                    ui.end_row();
-                    let changed = render_inline_condition_card(
-                        ui,
-                        cond,
-                        &mut rule.ai_smart_match_allow_cloud,
-                        can_remove,
-                        &mut remove_idx,
-                        c_idx,
-                        p,
-                    );
-                    if changed {
-                        state.invalidate_preview();
-                        outcome = InspectorOutcome::ModifiedRule;
-                    }
-                }
-            } else if state.inline_editor == ActiveInlineEditor::AddCondition {
-                ui.end_row();
-                if let Some(new_cond) = render_add_condition_picker(ui, p) {
-                    rule.root_group.items.push(ConditionNode::Leaf(new_cond));
-                    let new_idx = rule.root_group.items.len() - 1;
-                    state.inline_editor = ActiveInlineEditor::Condition(new_idx);
+        // Stacked strictly-vertical inline editor directly below the expanded row (ZERO overflow!)
+        if is_open {
+            if let Some(ConditionNode::Leaf(cond)) = rule.root_group.items.get_mut(idx) {
+                ui.add_space(3.0);
+                let changed = render_stacked_condition_editor(
+                    ui,
+                    cond,
+                    &mut rule.ai_smart_match_allow_cloud,
+                    idx,
+                    content_w,
+                    p,
+                );
+                if changed {
                     state.invalidate_preview();
                     outcome = InspectorOutcome::ModifiedRule;
                 }
             }
+        }
 
-            if let Some(rm) = remove_idx {
-                if rule.root_group.items.len() > 1 {
-                    rule.root_group.items.remove(rm);
-                    state.inline_editor = ActiveInlineEditor::None;
-                    state.invalidate_preview();
-                    outcome = InspectorOutcome::ModifiedRule;
+        ui.add_space(3.0);
+    }
+
+    if let Some(rm) = remove_idx {
+        if rule.root_group.items.len() > 1 {
+            rule.root_group.items.remove(rm);
+            state.inline_editor = ActiveInlineEditor::None;
+            state.invalidate_preview();
+            outcome = InspectorOutcome::ModifiedRule;
+        }
+    }
+
+    // "+ Add condition" button + friendly vertical picker
+    let add_open = state.inline_editor == ActiveInlineEditor::AddCondition;
+    if token_chip(
+        ui,
+        if add_open { "Cancel" } else { "+ Add condition" },
+        add_open,
+        p,
+    )
+    .clicked()
+    {
+        state.inline_editor = if add_open {
+            ActiveInlineEditor::None
+        } else {
+            ActiveInlineEditor::AddCondition
+        };
+    }
+
+    if state.inline_editor == ActiveInlineEditor::AddCondition {
+        ui.add_space(5.0);
+        if let Some(new_cond) = render_add_condition_picker(ui, content_w, p) {
+            rule.root_group.items.push(ConditionNode::Leaf(new_cond));
+            let new_idx = rule.root_group.items.len() - 1;
+            state.inline_editor = ActiveInlineEditor::Condition(new_idx);
+            state.invalidate_preview();
+            outcome = InspectorOutcome::ModifiedRule;
+        }
+    }
+
+    ui.add_space(9.0);
+
+    // ------------------------------------------------------------------------
+    // STEP 2: IN THESE FOLDERS (direct 1-click toggle pills — always visible!)
+    // ------------------------------------------------------------------------
+    ui.horizontal(|ui| {
+        section_heading(ui, "2. IN THESE FOLDERS", p);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Label::new(
+                        egui::RichText::new("+ Folder…")
+                            .font(font_medium(11.0))
+                            .color(p.text_muted),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Add another folder to watch")
+                .clicked()
+            {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Choose Folder to Watch")
+                    .pick_folder()
+                {
+                    outcome = InspectorOutcome::AddWatchedFolder(dir);
                 }
             }
         });
     });
-    node_centers.push(when_center);
-
-    ui.add_space(10.0);
-
-    // Step 2: SCOPE
-    let scope_center = render_timeline_step(ui, Icon::Folder, "Scope", p, |ui| {
-        let scope_open = state.inline_editor == ActiveInlineEditor::Scope;
-        let lbl = rule.scope_label(folders);
-        if token_chip(ui, &lbl, scope_open, p).clicked() {
-            state.inline_editor = if scope_open {
-                ActiveInlineEditor::None
-            } else {
-                ActiveInlineEditor::Scope
-            };
+    ui.add_space(4.0);
+    let all_watched = matches!(rule.scope, RuleScope::AllWatched);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        if token_chip(ui, "All Folders", all_watched, p).clicked() {
+            rule.scope = RuleScope::AllWatched;
+            state.invalidate_preview();
+            outcome = InspectorOutcome::ModifiedRule;
         }
-
-        if state.inline_editor == ActiveInlineEditor::Scope {
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.border_subtle))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    let mut all_watched = matches!(rule.scope, RuleScope::AllWatched);
-                    if ui
-                        .checkbox(&mut all_watched, "All watched folders")
-                        .changed()
-                    {
-                        if all_watched {
-                            rule.scope = RuleScope::AllWatched;
-                        } else {
-                            let first = folders.first().map(|f| vec![f.id.clone()]).unwrap_or_default();
-                            rule.scope = RuleScope::Folders { folder_ids: first };
-                        }
-                        state.invalidate_preview();
-                        outcome = InspectorOutcome::ModifiedRule;
+        for f in folders {
+            let active = !all_watched && rule.scope.includes_folder(&f.id);
+            if token_chip(ui, &f.name, active, p).clicked() {
+                let mut ids = match &rule.scope {
+                    RuleScope::Folders { folder_ids } => folder_ids.clone(),
+                    RuleScope::AllWatched => Vec::new(),
+                };
+                if all_watched {
+                    ids = vec![f.id.clone()];
+                } else if ids.contains(&f.id) {
+                    if ids.len() > 1 {
+                        ids.retain(|id| id != &f.id);
                     }
-
-                    if !all_watched {
-                        ui.add_space(4.0);
-                        for f in folders {
-                            let mut checked = rule.scope.includes_folder(&f.id);
-                            if ui.checkbox(&mut checked, &f.name).changed() {
-                                let mut ids = match &rule.scope {
-                                    RuleScope::Folders { folder_ids } => folder_ids.clone(),
-                                    RuleScope::AllWatched => {
-                                        folders.iter().map(|x| x.id.clone()).collect()
-                                    }
-                                };
-                                if checked {
-                                    if !ids.contains(&f.id) {
-                                        ids.push(f.id.clone());
-                                    }
-                                } else if ids.len() > 1 {
-                                    ids.retain(|id| id != &f.id);
-                                }
-                                rule.scope = RuleScope::Folders { folder_ids: ids };
-                                state.invalidate_preview();
-                                outcome = InspectorOutcome::ModifiedRule;
-                            }
-                        }
-                    }
-
-                    ui.add_space(6.0);
-                    if subtle_button(ui, "+ Watch Folder…", p).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Choose Folder to Watch")
-                            .pick_folder()
-                        {
-                            outcome = InspectorOutcome::AddWatchedFolder(dir);
-                        }
-                    }
-                });
-        }
-    });
-    node_centers.push(scope_center);
-
-    ui.add_space(10.0);
-
-    // Step 3: THEN
-    let then_center = render_timeline_step(ui, Icon::ArrowRight, "Then", p, |ui| {
-        let act_open = state.inline_editor == ActiveInlineEditor::Action;
-        let act_label = primary_action(rule)
-            .map(|a| {
-                if rule.actions.len() > 1 {
-                    format!("{} (+{})", short_action_phrase(a), rule.actions.len() - 1)
                 } else {
-                    short_action_phrase(a)
+                    ids.push(f.id.clone());
                 }
-            })
-            .unwrap_or_else(|| "Choose action".into());
-        if token_chip(ui, &act_label, true, p).clicked() {
-            state.inline_editor = if act_open {
-                ActiveInlineEditor::None
-            } else {
-                ActiveInlineEditor::Action
-            };
-        }
-
-        if state.inline_editor == ActiveInlineEditor::Action {
-            ui.add_space(6.0);
-            if render_inline_action_card(ui, rule, p) {
+                rule.scope = RuleScope::Folders { folder_ids: ids };
+                state.invalidate_preview();
                 outcome = InspectorOutcome::ModifiedRule;
             }
         }
     });
-    node_centers.push(then_center);
 
-    // Draw crisp vertical timeline connector segments between node icons
-    for pair in node_centers.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        if b.y > a.y + 30.0 {
-            ui.painter().line_segment(
-                [Pos2::new(a.x, a.y + 15.0), Pos2::new(b.x, b.y - 15.0)],
-                Stroke::new(1.2, p.border_strong),
-            );
-        }
+    ui.add_space(9.0);
+
+    // ------------------------------------------------------------------------
+    // STEP 3: THEN DO THIS (always visible inline Action picker!)
+    // ------------------------------------------------------------------------
+    section_heading(ui, "3. THEN DO THIS", p);
+    ui.add_space(4.0);
+    if render_direct_action_picker(ui, rule, content_w, p) {
+        outcome = InspectorOutcome::ModifiedRule;
     }
 
     outcome
 }
 
-fn render_timeline_step(
-    ui: &mut Ui,
-    icon: Icon,
-    heading: &str,
-    p: &Palette,
-    content: impl FnOnce(&mut Ui),
-) -> Pos2 {
-    let mut node_center = Pos2::ZERO;
-    ui.horizontal_top(|ui| {
-        let (box_rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-        node_center = box_rect.center();
-        ui.painter()
-            .rect_filled(box_rect, CornerRadius::same(7), p.surface);
-        ui.painter().rect_stroke(
-            box_rect,
-            CornerRadius::same(7),
-            Stroke::new(1.0, p.border_subtle),
-            StrokeKind::Inside,
-        );
-        draw_icon(
-            ui.painter(),
-            Rect::from_center_size(box_rect.center(), Vec2::splat(13.5)),
-            icon,
-            p.text_secondary,
-        );
-
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.label(
-                egui::RichText::new(heading)
-                    .font(font_semibold(12.5))
-                    .color(p.text_primary),
-            );
-            content(ui);
-        });
-    });
-    node_center
+fn friendly_target_label(t: ConditionTarget) -> &'static str {
+    match t {
+        ConditionTarget::Kind => "File Type (PDF, Image, Video…)",
+        ConditionTarget::Name => "File Name (without extension)",
+        ConditionTarget::FullName => "Full File Name",
+        ConditionTarget::Extension => "File Extension (.pdf, .png…)",
+        ConditionTarget::PdfMetadata => "PDF Info (4×6 label, Producer, Title)",
+        ConditionTarget::Contents => "Text Inside PDF / Document",
+        ConditionTarget::AiSmartMatch => "AI Smart Match (Plain English)",
+        ConditionTarget::SourceUrl => "Downloaded From Website",
+        ConditionTarget::DateModified => "File Age (Last Modified)",
+        ConditionTarget::DateAdded => "File Age (Date Added)",
+        ConditionTarget::DateAccessed => "File Age (Last Opened)",
+        ConditionTarget::Size => "File Size",
+        _ => t.label(),
+    }
 }
 
-fn render_inline_condition_card(
+fn singular_kind_key(key: &str) -> String {
+    FileKind::ALL
+        .iter()
+        .find(|k| k.key().eq_ignore_ascii_case(key))
+        .map(|k| k.label().to_string())
+        .unwrap_or_else(|| key.to_string())
+}
+
+fn plain_condition_sentence(c: &Condition) -> String {
+    match c.target {
+        ConditionTarget::Kind => format!("File type is {}", singular_kind_key(&c.value)),
+        ConditionTarget::Extension => {
+            format!("Extension is .{}", c.value.trim_start_matches('.'))
+        }
+        ConditionTarget::AiSmartMatch => {
+            format!("AI Smart Match: \"{}\"", truncate(&c.value, 32))
+        }
+        ConditionTarget::SourceUrl => format!("Downloaded from \"{}\"", truncate(&c.value, 26)),
+        ConditionTarget::PdfMetadata => {
+            if c.value.eq_ignore_ascii_case("4x6 shipping label") {
+                "PDF is a 4×6 shipping label".into()
+            } else {
+                format!("PDF info contains \"{}\"", truncate(&c.value, 24))
+            }
+        }
+        ConditionTarget::Contents => {
+            format!("Document text contains \"{}\"", truncate(&c.value, 22))
+        }
+        ConditionTarget::Name | ConditionTarget::FullName => match c.operator {
+            Operator::StartsWith => format!("File name starts with \"{}\"", truncate(&c.value, 20)),
+            Operator::EndsWith => format!("File name ends with \"{}\"", truncate(&c.value, 20)),
+            Operator::Contains => format!("File name contains \"{}\"", truncate(&c.value, 20)),
+            _ => format!(
+                "File name {} \"{}\"",
+                c.operator.label().to_lowercase(),
+                truncate(&c.value, 20)
+            ),
+        },
+        ConditionTarget::DateAdded
+        | ConditionTarget::DateModified
+        | ConditionTarget::DateAccessed => match c.operator {
+            Operator::OlderThan => {
+                format!("Older than {} {}", c.value.trim(), c.time_unit.label().to_lowercase())
+            }
+            Operator::NewerThan => {
+                format!("Newer than {} {}", c.value.trim(), c.time_unit.label().to_lowercase())
+            }
+            Operator::InTheLast => format!(
+                "Modified in the last {} {}",
+                c.value.trim(),
+                c.time_unit.label().to_lowercase()
+            ),
+            Operator::IsToday => "Modified today".into(),
+            _ => format!("Date {} {}", c.operator.label().to_lowercase(), c.value.trim()),
+        },
+        ConditionTarget::Size => format!(
+            "File size {} {} {}",
+            c.operator.label().to_lowercase(),
+            c.value.trim(),
+            c.size_unit.label()
+        ),
+        _ => format!(
+            "{} {} {}",
+            c.target.label(),
+            c.operator.label().to_lowercase(),
+            truncate(&c.value, 20)
+        ),
+    }
+}
+
+fn plain_group_sentence(g: &ConditionGroup) -> String {
+    let hints: Vec<String> = g
+        .items
+        .iter()
+        .take(3)
+        .filter_map(|n| match n {
+            ConditionNode::Leaf(c) => Some(short_condition_phrase(c)),
+            ConditionNode::Group(_) => None,
+        })
+        .collect();
+    if hints.is_empty() {
+        format!(
+            "Matches {} of {} checks",
+            g.mode.label().to_lowercase(),
+            g.items.len()
+        )
+    } else {
+        format!("{} of: {}", g.mode.label(), hints.join(" / "))
+    }
+}
+
+/// Strictly width-bounded vertical 2-line condition editor (guaranteed zero horizontal overflow!).
+fn render_stacked_condition_editor(
     ui: &mut Ui,
     cond: &mut Condition,
     allow_cloud: &mut bool,
-    can_remove: bool,
-    remove_idx: &mut Option<usize>,
     c_idx: usize,
+    content_w: f32,
     p: &Palette,
 ) -> bool {
     let mut changed = false;
+    let inner_w = (content_w - 22.0).max(200.0);
+
     egui::Frame::new()
-        .fill(p.surface)
+        .fill(p.input_bg)
         .stroke(Stroke::new(1.0, p.border_strong))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            ui.set_width((ui.available_width() - 4.0).max(200.0));
-            // Target dropdown
-            ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                // Line 1: Full-width "What to check" selector
                 egui::ComboBox::from_id_salt(("cond_target", c_idx))
-                    .selected_text(cond.target.label())
-                    .width(118.0)
+                    .selected_text(friendly_target_label(cond.target))
+                    .width(inner_w)
                     .show_ui(ui, |ui| {
                         for &t in ConditionTarget::ALL {
-                            if ui.selectable_value(&mut cond.target, t, t.label()).changed() {
+                            if ui
+                                .selectable_value(&mut cond.target, t, friendly_target_label(t))
+                                .changed()
+                            {
                                 cond.operator = t.operators()[0];
                                 if t == ConditionTarget::Kind && cond.value.is_empty() {
                                     cond.value = "pdf".into();
@@ -863,83 +1053,66 @@ fn render_inline_condition_card(
                 if !ops.contains(&cond.operator) {
                     cond.operator = ops[0];
                 }
-                egui::ComboBox::from_id_salt(("cond_op", c_idx))
-                    .selected_text(cond.operator.label_for_target(cond.target))
-                    .width(118.0)
-                    .show_ui(ui, |ui| {
-                        for &op in ops {
-                            if ui
-                                .selectable_value(
-                                    &mut cond.operator,
-                                    op,
-                                    op.label_for_target(cond.target),
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        }
-                    });
-            });
 
-            // Value editor tailored to ConditionTarget
-            if cond.target == ConditionTarget::Kind {
-                ui.add_space(4.0);
-                egui::ComboBox::from_id_salt(("cond_kind", c_idx))
-                    .selected_text(pluralize_kind_key(&cond.value))
-                    .width(244.0)
-                    .show_ui(ui, |ui| {
-                        for &k in FileKind::ALL {
-                            if ui
-                                .selectable_value(
-                                    &mut cond.value,
-                                    k.key().to_string(),
-                                    pluralize_kind_key(k.key()),
-                                )
-                                .changed()
-                            {
-                                changed = true;
+                // Line 2: Tailored controls strictly sized to `inner_w`
+                if cond.target == ConditionTarget::Kind {
+                    egui::ComboBox::from_id_salt(("cond_kind", c_idx))
+                        .selected_text(pluralize_kind_key(&cond.value))
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for &k in FileKind::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut cond.value,
+                                        k.key().to_string(),
+                                        pluralize_kind_key(k.key()),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
                             }
+                        });
+                } else if cond.target.is_date()
+                    && matches!(
+                        cond.operator,
+                        Operator::OlderThan | Operator::NewerThan | Operator::InTheLast
+                    )
+                {
+                    let op_w = 104.0;
+                    let unit_w = 88.0;
+                    let num_w = (inner_w - op_w - unit_w - 16.0).max(46.0);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("cond_op", c_idx))
+                            .selected_text(cond.operator.label_for_target(cond.target))
+                            .width(op_w)
+                            .show_ui(ui, |ui| {
+                                for &op in ops {
+                                    if ui
+                                        .selectable_value(
+                                            &mut cond.operator,
+                                            op,
+                                            op.label_for_target(cond.target),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cond.value)
+                                    .desired_width(num_w)
+                                    .hint_text("24"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
                         }
-                    });
-            } else if cond.operator.needs_value() {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let hint = match cond.target {
-                        ConditionTarget::AiSmartMatch => "e.g. eBay USPS shipping label",
-                        ConditionTarget::PdfMetadata => "e.g. eBay or 4x6 shipping label",
-                        ConditionTarget::SourceUrl => "e.g. ebay.com",
-                        ConditionTarget::DateAdded
-                        | ConditionTarget::DateModified
-                        | ConditionTarget::DateAccessed => "24",
-                        ConditionTarget::Size => "50",
-                        _ => "Value…",
-                    };
-                    let val_w = if cond.target.is_date() || cond.target.is_size() {
-                        90.0
-                    } else {
-                        236.0
-                    };
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut cond.value)
-                                .desired_width(val_w)
-                                .hint_text(hint),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    if cond.target.is_date()
-                        && matches!(
-                            cond.operator,
-                            Operator::OlderThan | Operator::NewerThan | Operator::InTheLast
-                        )
-                    {
                         egui::ComboBox::from_id_salt(("cond_tu", c_idx))
                             .selected_text(cond.time_unit.label())
-                            .width(96.0)
+                            .width(unit_w)
                             .show_ui(ui, |ui| {
                                 for &tu in TimeUnit::ALL {
                                     if ui
@@ -950,10 +1123,42 @@ fn render_inline_condition_card(
                                     }
                                 }
                             });
-                    } else if cond.target.is_size() {
+                    });
+                } else if cond.target.is_size() {
+                    let op_w = 104.0;
+                    let unit_w = 78.0;
+                    let num_w = (inner_w - op_w - unit_w - 16.0).max(46.0);
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("cond_op", c_idx))
+                            .selected_text(cond.operator.label_for_target(cond.target))
+                            .width(op_w)
+                            .show_ui(ui, |ui| {
+                                for &op in ops {
+                                    if ui
+                                        .selectable_value(
+                                            &mut cond.operator,
+                                            op,
+                                            op.label_for_target(cond.target),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cond.value)
+                                    .desired_width(num_w)
+                                    .hint_text("50"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
                         egui::ComboBox::from_id_salt(("cond_su", c_idx))
                             .selected_text(cond.size_unit.label())
-                            .width(80.0)
+                            .width(unit_w)
                             .show_ui(ui, |ui| {
                                 for &su in SizeUnit::ALL {
                                     if ui
@@ -964,113 +1169,228 @@ fn render_inline_condition_card(
                                     }
                                 }
                             });
-                    }
-                });
-            }
-
-            // Explicit per-rule privacy opt-in toggle for AI Smart Match
-            if cond.target == ConditionTarget::AiSmartMatch {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if slim_toggle(ui, allow_cloud, p).changed() {
+                    });
+                } else if cond.operator.needs_value() {
+                    let hint = match cond.target {
+                        ConditionTarget::AiSmartMatch => "e.g. eBay USPS shipping label",
+                        ConditionTarget::PdfMetadata => "e.g. 4x6 shipping label or eBay",
+                        ConditionTarget::SourceUrl => "e.g. ebay.com",
+                        _ => "Enter text to match…",
+                    };
+                    if ops.len() > 1 {
+                        let op_w = 104.0;
+                        let val_w = (inner_w - op_w - 10.0).max(100.0);
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt(("cond_op", c_idx))
+                                .selected_text(cond.operator.label_for_target(cond.target))
+                                .width(op_w)
+                                .show_ui(ui, |ui| {
+                                    for &op in ops {
+                                        if ui
+                                            .selectable_value(
+                                                &mut cond.operator,
+                                                op,
+                                                op.label_for_target(cond.target),
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut cond.value)
+                                        .desired_width(val_w)
+                                        .hint_text(hint),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    } else if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut cond.value)
+                                .desired_width(inner_w)
+                                .hint_text(hint),
+                        )
+                        .changed()
+                    {
                         changed = true;
                     }
-                    ui.label(
-                        egui::RichText::new("Allow cloud AI (PII-scrubbed text only, no images)")
-                            .font(font_regular(11.0))
-                            .color(p.text_secondary),
-                    );
-                });
-                ui.label(
-                    egui::RichText::new(if *allow_cloud {
-                        "Uses configured cloud API with PII scrubbing (never raw images)."
-                    } else {
-                        "Runs strictly locally on Ollama (supports page-1 PDF vision)."
-                    })
-                    .font(font_regular(10.5))
-                    .color(p.text_muted),
-                );
-            }
-
-            if can_remove {
-                ui.add_space(6.0);
-                if danger_subtle_button(ui, "Remove Filter", p).clicked() {
-                    *remove_idx = Some(c_idx);
+                } else {
+                    egui::ComboBox::from_id_salt(("cond_op", c_idx))
+                        .selected_text(cond.operator.label_for_target(cond.target))
+                        .width(inner_w)
+                        .show_ui(ui, |ui| {
+                            for &op in ops {
+                                if ui
+                                    .selectable_value(
+                                        &mut cond.operator,
+                                        op,
+                                        op.label_for_target(cond.target),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
                 }
-            }
+
+                // Explicit per-rule privacy opt-in toggle for AI Smart Match
+                if cond.target == ConditionTarget::AiSmartMatch {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if slim_toggle(ui, allow_cloud, p).changed() {
+                            changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new("Allow cloud AI (PII-scrubbed text only)")
+                                .font(font_regular(11.0))
+                                .color(p.text_secondary),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(if *allow_cloud {
+                            "Uses configured cloud API with PII scrubbing (never raw images)."
+                        } else {
+                            "Runs strictly locally on Ollama (supports page-1 PDF vision)."
+                        })
+                        .font(font_regular(10.5))
+                        .color(p.text_muted),
+                    );
+                }
+            });
         });
     changed
 }
 
-fn render_add_condition_picker(ui: &mut Ui, p: &Palette) -> Option<Condition> {
+fn render_add_condition_picker(ui: &mut Ui, content_w: f32, p: &Palette) -> Option<Condition> {
     let mut picked = None;
+    let inner_w = (content_w - 20.0).max(200.0);
+
     egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border_strong))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
-            type Preset = (&'static str, fn() -> Condition);
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            type Preset = (&'static str, &'static str, fn() -> Condition);
             let presets: &[Preset] = &[
-                ("AI Smart Match (plain English)", || {
-                    Condition::new(
-                        ConditionTarget::AiSmartMatch,
-                        Operator::Matches,
-                        "shipping label or invoice",
-                    )
-                }),
-                ("PDF Info (4×6 label, producer, title)", || {
-                    Condition::new(ConditionTarget::PdfMetadata, Operator::Contains, "eBay")
-                }),
-                ("Download Source URL (origin domain)", || {
-                    Condition::new(ConditionTarget::SourceUrl, Operator::Contains, "ebay.com")
-                }),
-                ("Older than (age threshold)", || {
-                    let mut c = Condition::new(ConditionTarget::DateModified, Operator::OlderThan, "24");
-                    c.time_unit = TimeUnit::Hours;
-                    c
-                }),
-                ("Name contains / starts with", || {
-                    Condition::new(ConditionTarget::Name, Operator::Contains, "")
-                }),
-                ("PDF / Text Contents", || {
-                    Condition::new(ConditionTarget::Contents, Operator::Contains, "")
-                }),
-                ("File Size greater than", || {
-                    let mut c = Condition::new(ConditionTarget::Size, Operator::GreaterThan, "100");
-                    c.size_unit = SizeUnit::Megabytes;
-                    c
-                }),
+                (
+                    "4×6 Shipping Label (PDF)",
+                    "Matches eBay, USPS & UPS thermal label PDFs offline",
+                    || {
+                        Condition::new(
+                            ConditionTarget::PdfMetadata,
+                            Operator::Contains,
+                            "4x6 shipping label",
+                        )
+                    },
+                ),
+                (
+                    "AI Smart Match (Plain English)",
+                    "Recognizes scanned or UUID-named labels via local Ollama",
+                    || {
+                        Condition::new(
+                            ConditionTarget::AiSmartMatch,
+                            Operator::Matches,
+                            "eBay shipping label",
+                        )
+                    },
+                ),
+                (
+                    "File Age (Older than…)",
+                    "e.g. older than 24 hours or 14 days",
+                    || {
+                        let mut c =
+                            Condition::new(ConditionTarget::DateModified, Operator::OlderThan, "24");
+                        c.time_unit = TimeUnit::Hours;
+                        c
+                    },
+                ),
+                (
+                    "Downloaded From Website",
+                    "Matches browser origin domain like ebay.com",
+                    || Condition::new(ConditionTarget::SourceUrl, Operator::Contains, "ebay.com"),
+                ),
+                (
+                    "PDF Info (Producer / Title)",
+                    "Matches PDF metadata fields",
+                    || Condition::new(ConditionTarget::PdfMetadata, Operator::Contains, "eBay"),
+                ),
+                (
+                    "Text Inside PDF / File",
+                    "Searches selectable text or OCR inside documents",
+                    || Condition::new(ConditionTarget::Contents, Operator::Contains, ""),
+                ),
+                (
+                    "File Type (PDF, Image, Video…)",
+                    "Filter by document category",
+                    || Condition::new(ConditionTarget::Kind, Operator::Is, "pdf"),
+                ),
+                (
+                    "File Name",
+                    "Contains or starts with text",
+                    || Condition::new(ConditionTarget::Name, Operator::Contains, ""),
+                ),
+                (
+                    "File Size",
+                    "Larger or smaller than a threshold",
+                    || {
+                        let mut c = Condition::new(ConditionTarget::Size, Operator::GreaterThan, "50");
+                        c.size_unit = SizeUnit::Megabytes;
+                        c
+                    },
+                ),
             ];
-            for &(label, builder) in presets {
+
+            for (title, sub, factory) in presets {
                 let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), egui::Sense::click());
+                    ui.allocate_exact_size(Vec2::new(inner_w, 36.0), egui::Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                if ui.is_rect_visible(rect) {
-                    if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::same(6), p.surface_hover);
-                    }
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 8.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        label,
-                        font_regular(12.0),
-                        p.text_primary,
-                    );
+                if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(7), p.surface_hover);
                 }
+                ui.painter().text(
+                    Pos2::new(rect.left() + 8.0, rect.top() + 11.0),
+                    Align2::LEFT_CENTER,
+                    *title,
+                    font_medium(12.0),
+                    p.text_primary,
+                );
+                ui.painter().text(
+                    Pos2::new(rect.left() + 8.0, rect.top() + 26.0),
+                    Align2::LEFT_CENTER,
+                    *sub,
+                    font_regular(10.5),
+                    p.text_muted,
+                );
                 if resp.clicked() {
-                    picked = Some(builder());
+                    picked = Some(factory());
                 }
             }
         });
     picked
 }
 
-fn render_inline_action_card(ui: &mut Ui, rule: &mut Rule, p: &Palette) -> bool {
+/// Direct always-visible inline Action selector (no hidden chip click or redundant wrapper box).
+fn render_direct_action_picker(
+    ui: &mut Ui,
+    rule: &mut Rule,
+    content_w: f32,
+    p: &Palette,
+) -> bool {
     let mut changed = false;
+
     if rule.actions.is_empty() {
         rule.actions.push(Action::MoveToTrash);
+        changed = true;
     }
     let idx = rule
         .actions
@@ -1090,104 +1410,112 @@ fn render_inline_action_card(ui: &mut Ui, rule: &mut Rule, p: &Palette) -> bool 
         })
         .unwrap_or(0);
 
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0, p.border_strong))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            let cur_kind = action_kind_index(&rule.actions[idx]);
-            let mut next_kind = cur_kind;
-            let labels = [
-                "Move to Trash",
-                "Move to Folder…",
-                "Copy to Folder…",
-                "Sort into Subfolder",
-                "Rename",
-                "Archive (.zip)",
-                "Extract Archive",
-                "Ignore / Skip",
-            ];
-            egui::ComboBox::from_id_salt("primary_action_kind")
-                .selected_text(labels[cur_kind])
-                .width(236.0)
-                .show_ui(ui, |ui| {
-                    for (i, lbl) in labels.iter().enumerate() {
-                        ui.selectable_value(&mut next_kind, i, *lbl);
-                    }
-                });
-            if next_kind != cur_kind {
-                let default_dir = dirs::document_dir().unwrap_or_else(|| PathBuf::from("."));
-                rule.actions[idx] = match next_kind {
-                    0 => Action::MoveToTrash,
-                    1 => Action::Move {
-                        destination: default_dir,
-                        collision: CollisionPolicy::Rename,
-                    },
-                    2 => Action::Copy {
-                        destination: default_dir,
-                        collision: CollisionPolicy::Rename,
-                    },
-                    3 => Action::SortIntoSubfolder {
-                        pattern: "{date_modified:%Y}/{date_modified:%m}".into(),
-                        collision: CollisionPolicy::Rename,
-                    },
-                    4 => Action::Rename {
-                        pattern: "{date_now:%Y-%m-%d}-{name}.{ext}".into(),
-                        collision: CollisionPolicy::Rename,
-                    },
-                    5 => Action::Archive {
-                        format: ArchiveFormat::Zip,
-                        remove_original: false,
-                    },
-                    6 => Action::Unarchive {
-                        remove_archive: false,
-                    },
-                    _ => Action::Ignore,
-                };
-                changed = true;
+    let cur_kind = action_kind_index(&rule.actions[idx]);
+    let mut next_kind = cur_kind;
+    let labels = [
+        "Move to Trash",
+        "Move to Folder…",
+        "Copy to Folder…",
+        "Sort into Subfolder…",
+        "Rename File…",
+        "Archive (.zip)",
+        "Extract Archive",
+        "Ignore / Skip",
+    ];
+    egui::ComboBox::from_id_salt(("direct_action_kind", &rule.id))
+        .selected_text(labels[cur_kind])
+        .width(content_w)
+        .show_ui(ui, |ui| {
+            for (i, lbl) in labels.iter().enumerate() {
+                ui.selectable_value(&mut next_kind, i, *lbl);
             }
+        });
+    if next_kind != cur_kind {
+        let default_dir = dirs::document_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Documents"));
+        rule.actions[idx] = match next_kind {
+            0 => Action::MoveToTrash,
+            1 => Action::Move {
+                destination: default_dir,
+                collision: CollisionPolicy::Rename,
+            },
+            2 => Action::Copy {
+                destination: default_dir,
+                collision: CollisionPolicy::Rename,
+            },
+            3 => Action::SortIntoSubfolder {
+                pattern: "{date_modified:%Y}/{date_modified:%m}".into(),
+                collision: CollisionPolicy::Rename,
+            },
+            4 => Action::Rename {
+                pattern: "{date_now:%Y-%m-%d}-{name}.{ext}".into(),
+                collision: CollisionPolicy::Rename,
+            },
+            5 => Action::Archive {
+                format: ArchiveFormat::Zip,
+                remove_original: false,
+            },
+            6 => Action::Unarchive {
+                remove_archive: false,
+            },
+            _ => Action::Ignore,
+        };
+        changed = true;
+    }
 
-            // Secondary parameters for Move/Copy/Rename/Sort
-            match &mut rule.actions[idx] {
-                Action::Move { destination, .. } | Action::Copy { destination, .. } => {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let mut s = destination.to_string_lossy().to_string();
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut s).desired_width(166.0))
-                            .changed()
-                        {
-                            *destination = PathBuf::from(s);
-                            changed = true;
-                        }
-                        if subtle_button(ui, "Browse", p).clicked() {
-                            if let Some(dir) = rfd::FileDialog::new()
-                                .set_title("Choose Destination Folder")
-                                .pick_folder()
-                            {
-                                *destination = dir;
-                                changed = true;
-                            }
-                        }
-                    });
+    match &mut rule.actions[idx] {
+        Action::Move { destination, .. } | Action::Copy { destination, .. } => {
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                let mut s = destination.to_string_lossy().to_string();
+                let edit_w = (content_w - 82.0).max(110.0);
+                if ui
+                    .add(egui::TextEdit::singleline(&mut s).desired_width(edit_w))
+                    .changed()
+                {
+                    *destination = PathBuf::from(s);
+                    changed = true;
                 }
-                Action::SortIntoSubfolder { pattern, .. } | Action::Rename { pattern, .. } => {
-                    ui.add_space(6.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(pattern)
-                                .desired_width(236.0)
-                                .hint_text("{date_modified:%Y}/{date_modified:%m}"),
-                        )
-                        .changed()
+                if subtle_button(ui, "Browse", p).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new()
+                        .set_title("Choose Destination Folder")
+                        .pick_folder()
                     {
+                        *destination = dir;
                         changed = true;
                     }
                 }
-                _ => {}
+            });
+        }
+        Action::SortIntoSubfolder { pattern, .. } | Action::Rename { pattern, .. } => {
+            ui.add_space(5.0);
+            if ui
+                .add(
+                    egui::TextEdit::singleline(pattern)
+                        .desired_width(content_w)
+                        .hint_text("{date_modified:%Y}/{date_modified:%m}"),
+                )
+                .changed()
+            {
+                changed = true;
             }
-        });
+        }
+        _ => {}
+    }
+
+    if rule.actions.len() > 1 {
+        ui.add_space(3.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "+ {} additional step{} (view in Advanced tab)",
+                rule.actions.len() - 1,
+                if rule.actions.len() - 1 == 1 { "" } else { "s" }
+            ))
+            .font(font_regular(11.0))
+            .color(p.text_muted),
+        );
+    }
+
     changed
 }
 
@@ -1205,26 +1533,43 @@ fn action_kind_index(a: &Action) -> usize {
     }
 }
 
-/// Live File Match card matching Option B's sleek right-rail live verification block.
+/// Live Check card: shows total matches right now + strictly truncated per-condition trace.
 fn render_live_match_card(
     ui: &mut Ui,
     rule: &Rule,
     ctrl: &AppController,
     state: &mut InspectorState,
+    content_w: f32,
     p: &Palette,
 ) -> InspectorOutcome {
     let mut outcome = InspectorOutcome::None;
 
+    let match_count = state
+        .cached_scope_preview
+        .as_ref()
+        .map(|pr| pr.matched_files.len())
+        .unwrap_or(0);
+
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("Live File Match")
-                .font(font_semibold(12.5))
-                .color(p.text_primary),
-        );
+        section_heading(ui, "LIVE CHECK", p);
+        ui.add_space(4.0);
+        if match_count > 0 {
+            quiet_badge(
+                ui,
+                &format!(
+                    "{match_count} match{}",
+                    if match_count == 1 { "es" } else { "" }
+                ),
+                p.ok,
+                p.ok_soft,
+            );
+        } else {
+            quiet_badge(ui, "0 matches", p.text_muted, p.surface);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_button(ui, Icon::Paperclip, 24.0, 13.0, "Choose sample file…", p).clicked() {
+            if icon_button(ui, Icon::Paperclip, 24.0, 13.0, "Test against any file…", p).clicked() {
                 if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Choose File to Preview Against")
+                    .set_title("Choose File to Test Against")
                     .pick_file()
                 {
                     state.custom_sample = Some(file);
@@ -1257,13 +1602,16 @@ fn render_live_match_card(
 
     ui.add_space(6.0);
 
+    let card_inner_w = (content_w - 24.0).max(200.0);
     egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            ui.set_width((ui.available_width()).max(180.0));
+            ui.set_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
+
             let Some(sample_path) = state.current_sample_path().cloned() else {
                 ui.label(
                     egui::RichText::new("No files in selected folder(s) yet. Click the paperclip icon to test any file.")
@@ -1278,10 +1626,13 @@ fn render_live_match_card(
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| sample_path.to_string_lossy().to_string());
 
-            ui.label(
-                egui::RichText::new(&fname)
-                    .font(font_semibold(12.5))
-                    .color(p.text_primary),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&fname)
+                        .font(font_semibold(12.5))
+                        .color(p.text_primary),
+                )
+                .truncate(),
             );
 
             if let Some(ref eval) = state.cached_eval {
@@ -1315,6 +1666,7 @@ fn render_live_match_card(
                 });
 
                 ui.add_space(8.0);
+                let trace_w = (card_inner_w - 22.0).max(160.0);
                 for tr in &eval.traces {
                     ui.horizontal_top(|ui| {
                         let (icon, col) = if tr.matched {
@@ -1324,22 +1676,47 @@ fn render_live_match_card(
                         };
                         icon_widget(ui, icon, 12.5, col);
                         ui.vertical(|ui| {
+                            ui.set_max_width(trace_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                egui::RichText::new(&tr.description)
-                                    .font(font_regular(11.5))
-                                    .color(p.text_primary),
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&tr.description)
+                                        .font(font_regular(11.5))
+                                        .color(p.text_primary),
+                                )
+                                .truncate(),
                             );
                             if !tr.actual.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(truncate(&tr.actual, 44))
-                                        .font(font_regular(10.5))
-                                        .color(p.text_muted),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&tr.actual)
+                                            .font(font_regular(10.5))
+                                            .color(p.text_muted),
+                                    )
+                                    .truncate(),
                                 );
                             }
                         });
                     });
                     ui.add_space(3.0);
+                }
+
+                // Helpful hint when a PDF rule has 0 deterministic matches
+                if !eval.matched
+                    && match_count == 0
+                    && !rule.uses_ai_smart_match()
+                    && sample_path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Tip: Scanned or UUID-named shipping labels? Click Pick Example or add AI Smart Match.",
+                        )
+                        .font(font_regular(10.5))
+                        .color(p.text_muted),
+                    );
                 }
             }
 
@@ -1367,6 +1744,7 @@ fn render_multi_folder_preview_tab(
     rule: &Rule,
     folders: &[FolderWatch],
     state: &InspectorState,
+    content_w: f32,
     p: &Palette,
 ) {
     let Some(ref prev) = state.cached_scope_preview else {
@@ -1399,12 +1777,14 @@ fn render_multi_folder_preview_tab(
 
     ui.add_space(10.0);
 
+    let card_inner_w = (content_w - 20.0).max(200.0);
     if prev.matched_files.is_empty() {
         egui::Frame::new()
             .fill(p.surface)
             .corner_radius(CornerRadius::same(9))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
+                ui.set_width(card_inner_w);
                 ui.label(
                     egui::RichText::new("No files currently match all deterministic conditions.")
                         .font(font_regular(12.0))
@@ -1424,15 +1804,20 @@ fn render_multi_folder_preview_tab(
             .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(10, 7))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                ui.set_width(card_inner_w);
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     icon_widget(ui, Icon::Check, 12.5, p.ok);
                     ui.vertical(|ui| {
+                        ui.set_max_width((card_inner_w - 24.0).max(150.0));
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            egui::RichText::new(fname)
-                                .font(font_medium(12.0))
-                                .color(p.text_primary),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(fname)
+                                    .font(font_medium(12.0))
+                                    .color(p.text_primary),
+                            )
+                            .truncate(),
                         );
                         ui.label(
                             egui::RichText::new(folder_name)
@@ -1742,14 +2127,21 @@ fn pick_smart_sample_index(files: &[PathBuf], rule: &Rule, ctrl: &AppController)
     if files.is_empty() {
         return 0;
     }
-    for (i, p) in files.iter().take(24).enumerate() {
+    let mut best_idx = 0usize;
+    let mut best_score = 0usize;
+    for (i, p) in files.iter().take(48).enumerate() {
         if let Some(eval) = ctrl.evaluate_rule_fast(rule, p) {
             if eval.matched {
                 return i;
             }
+            let partial = eval.traces.iter().filter(|t| t.matched).count();
+            if partial > best_score {
+                best_score = partial;
+                best_idx = i;
+            }
         }
     }
-    0
+    best_idx
 }
 
 pub fn draw_hairline(ui: &mut Ui, p: &Palette) {

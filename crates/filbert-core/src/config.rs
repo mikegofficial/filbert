@@ -1427,6 +1427,95 @@ pub struct RuleTemplate {
 pub fn builtin_templates() -> Vec<RuleTemplate> {
     vec![
         RuleTemplate {
+            name: "Trash Old eBay / Shipping Labels",
+            summary: "Move 4×6 or eBay shipping label PDFs older than 24 hours to Trash (works offline)",
+            build: || Rule {
+                id: Uuid::new_v4().to_string(),
+                name: "Trash Old eBay Shipping Labels".into(),
+                enabled: false,
+                description: "Catches 4×6 thermal shipping labels, eBay PDFs, and downloads from ebay.com older than 24 hours.".into(),
+                max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
+                root_group: ConditionGroup::new(
+                    MatchMode::All,
+                    vec![
+                        ConditionNode::Leaf(Condition::new(
+                            ConditionTarget::Kind,
+                            Operator::Is,
+                            "pdf",
+                        )),
+                        ConditionNode::Group(ConditionGroup::new(
+                            MatchMode::Any,
+                            vec![
+                                ConditionNode::Leaf(Condition::new(
+                                    ConditionTarget::PdfMetadata,
+                                    Operator::Contains,
+                                    "4x6 shipping label",
+                                )),
+                                ConditionNode::Leaf(Condition::new(
+                                    ConditionTarget::PdfMetadata,
+                                    Operator::Contains,
+                                    "eBay",
+                                )),
+                                ConditionNode::Leaf(Condition::new(
+                                    ConditionTarget::SourceUrl,
+                                    Operator::Contains,
+                                    "ebay.com",
+                                )),
+                            ],
+                        )),
+                        ConditionNode::Leaf(Condition::with_time(
+                            ConditionTarget::DateModified,
+                            Operator::OlderThan,
+                            "24",
+                            TimeUnit::Hours,
+                        )),
+                    ],
+                ),
+                actions: vec![Action::MoveToTrash],
+            },
+        },
+        RuleTemplate {
+            name: "Trash Old eBay Labels (AI Smart Match)",
+            summary: "Use local Ollama AI vision to recognize any rasterized/UUID eBay label PDF older than 24h",
+            build: || Rule {
+                id: Uuid::new_v4().to_string(),
+                name: "Trash Old eBay Labels (AI)".into(),
+                enabled: false,
+                description: "Uses local Ollama vision to catch UUID-named or scanned eBay/USPS shipping label PDFs older than 24 hours.".into(),
+                max_subfolder_depth: 2,
+                origin: RuleOrigin::User,
+                ai_confirmed: false,
+                ai_smart_match_allow_cloud: false,
+                scope: RuleScope::AllWatched,
+                root_group: ConditionGroup::new(
+                    MatchMode::All,
+                    vec![
+                        ConditionNode::Leaf(Condition::new(
+                            ConditionTarget::Kind,
+                            Operator::Is,
+                            "pdf",
+                        )),
+                        ConditionNode::Leaf(Condition::new(
+                            ConditionTarget::AiSmartMatch,
+                            Operator::Matches,
+                            "eBay shipping label",
+                        )),
+                        ConditionNode::Leaf(Condition::with_time(
+                            ConditionTarget::DateModified,
+                            Operator::OlderThan,
+                            "24",
+                            TimeUnit::Hours,
+                        )),
+                    ],
+                ),
+                actions: vec![Action::MoveToTrash],
+            },
+        },
+        RuleTemplate {
             name: "Ignore Incomplete Downloads",
             summary: "Skip .part, .crdownload, and .tmp files before other rules run",
             build: || Rule {

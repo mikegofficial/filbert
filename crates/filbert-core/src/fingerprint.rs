@@ -539,11 +539,27 @@ pub fn synthesize_draft_from_goal_and_examples(
     }
 
     // 3. Parse optional age threshold from goal (e.g., "older than 24 hours", "after 7 days").
+    //    If the user simply says "old" / "stale" without a number (e.g. "delete old ebay labels"),
+    //    add a sensible default age check they can tweak in one click.
     if let Some((op, num, unit)) = parse_time_threshold(&goal_lower) {
         conditions.push(ConditionNode::Leaf(Condition::with_time(
             ConditionTarget::DateModified,
             op,
             num.to_string(),
+            unit,
+        )));
+    } else if goal_lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
+        matches!(w, "old" | "older" | "stale" | "expired" | "aging")
+    }) {
+        let (num, unit) = if goal_lower.contains("label") {
+            ("24", TimeUnit::Hours)
+        } else {
+            ("14", TimeUnit::Days)
+        };
+        conditions.push(ConditionNode::Leaf(Condition::with_time(
+            ConditionTarget::DateModified,
+            Operator::OlderThan,
+            num,
             unit,
         )));
     }
@@ -1039,3 +1055,36 @@ fn capitalize_first(s: &str) -> String {
         None => String::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_old_ebay_labels_goal_includes_pdf_ai_age_and_trash() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "delete old ebay labels",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(!draft.rule.enabled, "draft must start disabled");
+        assert!(draft.used_ai_smart_match);
+        assert!(matches!(
+            draft.rule.actions.first(),
+            Some(Action::MoveToTrash)
+        ));
+        let has_pdf = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Kind && c.value == "pdf")
+        });
+        let has_ai = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::AiSmartMatch)
+        });
+        let has_age = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::DateModified && c.operator == Operator::OlderThan && c.value == "24" && c.time_unit == TimeUnit::Hours)
+        });
+        assert!(has_pdf, "expected PDF kind condition");
+        assert!(has_ai, "expected AI Smart Match condition");
+        assert!(has_age, "expected default 24h age condition for 'old'");
+    }
+}
+

@@ -11,7 +11,6 @@ pub enum Icon {
     Clock,
     Trash,
     Folder,
-    Search,
     Sparkles,
     Image,
     FileText,
@@ -24,12 +23,14 @@ pub enum Icon {
     ChevronUp,
     ChevronLeft,
     Paperclip,
-    ArrowRight,
     ArrowDown,
     Shield,
     Copy,
     RefreshCw,
     Upload,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
 }
 
 fn pt(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -155,10 +156,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             );
         }
-        Icon::Search => {
-            painter.circle_stroke(pt(rect, 10.5, 10.5), rect.width() * (6.8 / 24.0), stroke);
-            seg(painter, rect, 15.5, 15.5, 20.5, 20.5, stroke);
-        }
         Icon::Sparkles => {
             // Crisp 4-point star + small accent sparkle
             poly(
@@ -267,10 +264,6 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 stroke,
             );
         }
-        Icon::ArrowRight => {
-            seg(painter, rect, 5.0, 12.0, 19.0, 12.0, stroke);
-            poly(painter, rect, &[(13.0, 6.5), (19.0, 12.0), (13.0, 17.5)], false, stroke);
-        }
         Icon::ArrowDown => {
             seg(painter, rect, 12.0, 5.0, 12.0, 19.0, stroke);
             poly(painter, rect, &[(6.5, 13.0), (12.0, 19.0), (17.5, 13.0)], false, stroke);
@@ -330,6 +323,24 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter,
                 rect,
                 &[(4.0, 15.0), (4.0, 19.5), (20.0, 19.5), (20.0, 15.0)],
+                false,
+                stroke,
+            );
+        }
+        Icon::WindowMinimize => {
+            seg(painter, rect, 6.5, 12.5, 17.5, 12.5, stroke);
+        }
+        Icon::WindowMaximize => {
+            let r = Rect::from_min_max(pt(rect, 6.5, 6.5), pt(rect, 17.5, 17.5));
+            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        }
+        Icon::WindowRestore => {
+            let front = Rect::from_min_max(pt(rect, 5.5, 8.5), pt(rect, 15.0, 18.0));
+            painter.rect_stroke(front, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            poly(
+                painter,
+                rect,
+                &[(9.0, 8.5), (9.0, 5.5), (18.5, 5.5), (18.5, 15.0), (15.0, 15.0)],
                 false,
                 stroke,
             );

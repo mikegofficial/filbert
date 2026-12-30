@@ -286,6 +286,41 @@ pub fn icon_button(
     }
 }
 
+/// Circular CSD window control button (`–`, `□`, `×`) matching Spotifast & GNOME Files.
+pub fn window_control_button(
+    ui: &mut Ui,
+    icon: Icon,
+    is_close: bool,
+    tooltip: &str,
+    p: &Palette,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let bg = if resp.hovered() {
+            if is_close {
+                p.danger
+            } else {
+                p.surface_active
+            }
+        } else {
+            p.surface
+        };
+        let fg = if resp.hovered() && is_close {
+            Color32::WHITE
+        } else if resp.hovered() {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        ui.painter()
+            .circle_filled(rect.center(), rect.width() * 0.5, bg);
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.5));
+        draw_icon(ui.painter(), icon_rect, icon, fg);
+    }
+    resp.on_hover_text(tooltip)
+}
+
 /// Understated interactive token chip inside the Inspector (zero rainbow soup!).
 pub fn token_chip(ui: &mut Ui, label: &str, accent: bool, p: &Palette) -> Response {
     let font = font_medium(12.0);

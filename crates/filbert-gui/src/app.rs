@@ -29,7 +29,7 @@ use crate::views::{
 };
 use crate::widgets::{
     icon_button, pill_button, primary_button, quiet_badge, rail_folder_row, rail_nav_row,
-    section_heading, slim_toggle, subtle_button,
+    section_heading, slim_toggle, subtle_button, window_control_button,
 };
 use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use filbert_core::ai_privacy::{generic_folder_label, parse_and_sanitize_rules, SanitizedProposal};
@@ -163,6 +163,15 @@ impl FilbertApp {
                     app.nav = NavPage::Automations;
                     app.inspector.tab = InspectorTab::Advanced;
                 }
+                "edit-condition" => {
+                    app.nav = NavPage::Automations;
+                    app.inspector.tab = InspectorTab::Inspector;
+                    app.inspector.inline_editor =
+                        crate::inspector::ActiveInlineEditor::Condition(1);
+                }
+                "new-draft" => {
+                    app.start_new_blank_automation();
+                }
                 "ai-modal" => {
                     app.nav = NavPage::Automations;
                     app.ai_modal.open = true;
@@ -177,6 +186,16 @@ impl FilbertApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn pick_example_files_dialog(&mut self) {
+        let mut dlg = rfd::FileDialog::new().set_title("Choose Example File(s)");
+        if let Some(dl) = dirs::download_dir() {
+            dlg = dlg.set_directory(dl);
+        }
+        if let Some(files) = dlg.pick_files() {
+            self.ingest_example_files(&files);
+        }
     }
 
     fn ingest_example_files(&mut self, paths: &[PathBuf]) {
@@ -216,11 +235,13 @@ impl FilbertApp {
             explanation: synth.explanation,
             rule: synth.rule,
         });
+        self.command_input.clear();
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
         self.inspector.tab = InspectorTab::Inspector;
+        self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
-        self.show_toast("Draft built from example file — review in Inspector.");
+        self.show_toast("Draft built from example file — review and enable.");
     }
 
     fn create_draft_from_goal(&mut self, goal_text: &str) {
@@ -247,9 +268,11 @@ impl FilbertApp {
             explanation: synth.explanation,
             rule: synth.rule,
         });
+        self.command_input.clear();
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
         self.inspector.tab = InspectorTab::Inspector;
+        self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
     }
 
@@ -267,12 +290,13 @@ impl FilbertApp {
             goal_text: String::new(),
             examples: Vec::new(),
             clues: Vec::new(),
-            explanation: "Click any step below to configure your automation.".into(),
+            explanation: String::new(),
             rule: r,
         });
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
         self.inspector.tab = InspectorTab::Inspector;
+        self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
     }
 
@@ -489,26 +513,175 @@ impl FilbertApp {
     }
 
     // ========================================================================
+    // INTEGRATED BORDERLESS CSD TOP HEADER BAR (Spotifast / GNOME Files style)
+    // ========================================================================
+
+    fn render_integrated_header_bar(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let ctx = ui.ctx().clone();
+        let header_rect = ui.max_rect();
+
+        // Dragging any empty header region moves the borderless window; double-click maximizes.
+        let drag_resp = ui.interact(
+            header_rect,
+            ui.scope_id().with("csd_titlebar_drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag_resp.double_clicked() {
+            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        }
+
+        ui.horizontal_centered(|ui| {
+            // Left: Brand identity aligned with Left Rail + Canvas padding
+            ui.allocate_ui_with_layout(
+                Vec2::new(216.0, 34.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let (logo_r, _) =
+                        ui.allocate_exact_size(Vec2::splat(23.0), egui::Sense::hover());
+                    draw_filbert_logo(ui.painter(), logo_r, p.accent);
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Filbert")
+                            .font(font_bold(16.0))
+                            .color(p.text_primary),
+                    );
+                },
+            );
+
+            // Center: Clear Quick Rule Composer Pill + Templates + + New
+            let right_controls_w = 276.0;
+            let bar_w = (ui.available_width() - right_controls_w).clamp(240.0, 520.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(bar_w, 33.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(bar_rect, CornerRadius::same(16), p.input_bg);
+            ui.painter().rect_stroke(
+                bar_rect,
+                CornerRadius::same(16),
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
+
+            let has_text = !self.command_input.trim().is_empty();
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(11.0, 3.0))),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        icon_widget(
+                            ui,
+                            Icon::Sparkles,
+                            13.5,
+                            if has_text { p.accent } else { p.text_muted },
+                        );
+                        ui.add_space(2.0);
+                        let tail_w = if has_text { 86.0 } else { 28.0 };
+                        let input_w = (ui.available_width() - tail_w).max(110.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.command_input)
+                                .frame(egui::Frame::NONE)
+                                .font(font_regular(12.8))
+                                .desired_width(input_w)
+                                .hint_text("Describe a rule (e.g. Delete old eBay labels) or drop a file…"),
+                        );
+                        if self.focus_command_bar {
+                            resp.request_focus();
+                            self.focus_command_bar = false;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let goal = self.command_input.clone();
+                            self.create_draft_from_goal(&goal);
+                        }
+                        if has_text {
+                            if primary_button(ui, "Build", &p).clicked() {
+                                let goal = self.command_input.clone();
+                                self.create_draft_from_goal(&goal);
+                            }
+                        } else if icon_button(
+                            ui,
+                            Icon::Paperclip,
+                            24.0,
+                            13.5,
+                            "Pick an example file (like an eBay shipping label PDF)…",
+                            &p,
+                        )
+                        .clicked()
+                        {
+                            self.pick_example_files_dialog();
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(6.0);
+
+            // Quiet Templates menu button
+            let tpl_id = ui.make_persistent_id("templates_popup_menu");
+            let tpl_btn = subtle_button(ui, "Templates", &p);
+            egui::Popup::menu(&tpl_btn)
+                .id(tpl_id)
+                .show(|ui| {
+                    ui.set_min_width(270.0);
+                    for tpl in builtin_templates() {
+                        if ui.button(tpl.name).on_hover_text(tpl.summary).clicked() {
+                            let mut r = (tpl.build)();
+                            r.enabled = false;
+                            r.scope = self.ctrl.config.default_scope();
+                            self.active_draft = Some(DraftAutomation {
+                                goal_text: r.name.clone(),
+                                examples: Vec::new(),
+                                clues: Vec::new(),
+                                explanation: r.description.clone(),
+                                rule: r,
+                            });
+                            self.nav = NavPage::Automations;
+                            self.selection = Some(Selection::Draft);
+                            self.inspector.tab = InspectorTab::Inspector;
+                            self.inspector.inline_editor =
+                                crate::inspector::ActiveInlineEditor::None;
+                            self.inspector.invalidate_preview();
+                            ui.close();
+                        }
+                    }
+                });
+
+            if primary_button(ui, "+ New", &p).clicked() {
+                self.start_new_blank_automation();
+            }
+
+            // Right: Native-style circular CSD Window Controls (`–`, `□`, `×`)
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if window_control_button(ui, Icon::X, true, "Close", &p).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let max_icon = if is_max {
+                    Icon::WindowRestore
+                } else {
+                    Icon::WindowMaximize
+                };
+                let max_tip = if is_max { "Restore" } else { "Maximize" };
+                if window_control_button(ui, max_icon, false, max_tip, &p).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+                if window_control_button(ui, Icon::WindowMinimize, false, "Minimize", &p).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            });
+        });
+    }
+
+    // ========================================================================
     // ZONE 1: SLIM LEFT RAIL
     // ========================================================================
 
     fn render_left_rail(&mut self, ui: &mut Ui) {
         let p = self.palette;
-
-        // Brand Header (Geometric Filbert logo + Inter Bold wordmark)
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let (logo_r, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-            draw_filbert_logo(ui.painter(), logo_r, p.accent);
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Filbert")
-                    .font(font_bold(16.5))
-                    .color(p.text_primary),
-            );
-        });
-
-        ui.add_space(18.0);
 
         // Primary Nav
         let total_rules = self.ctrl.config.automations.len();
@@ -692,102 +865,7 @@ impl FilbertApp {
     fn render_automations_canvas(&mut self, ui: &mut Ui) {
         let p = self.palette;
 
-        // Top sleek pill command bar (Spotifast search bar rhythm + Paperclip example trigger)
-        ui.horizontal(|ui| {
-            let bar_w = (ui.available_width() - 180.0).max(200.0);
-            let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(bar_w, 34.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(17), p.input_bg);
-            ui.painter().rect_stroke(
-                bar_rect,
-                CornerRadius::same(17),
-                Stroke::new(1.0, p.border_subtle),
-                StrokeKind::Inside,
-            );
-
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(12.0, 4.0))),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        icon_widget(ui, Icon::Search, 14.0, p.text_muted);
-                        ui.add_space(2.0);
-                        let input_w = (ui.available_width() - 28.0).max(100.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.command_input)
-                                .frame(egui::Frame::NONE)
-                                .font(font_regular(13.0))
-                                .desired_width(input_w)
-                                .hint_text("Ask Filbert, describe a rule, or press / …"),
-                        );
-                        if self.focus_command_bar {
-                            resp.request_focus();
-                            self.focus_command_bar = false;
-                        }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let goal = self.command_input.clone();
-                            self.create_draft_from_goal(&goal);
-                        }
-                        if icon_button(
-                            ui,
-                            Icon::Paperclip,
-                            24.0,
-                            14.0,
-                            "Pick an example file (like an eBay shipping label PDF)…",
-                            &p,
-                        )
-                        .clicked()
-                        {
-                            let mut dlg = rfd::FileDialog::new()
-                                .set_title("Choose Example File(s)");
-                            if let Some(dl) = dirs::download_dir() {
-                                dlg = dlg.set_directory(dl);
-                            }
-                            if let Some(files) = dlg.pick_files() {
-                                self.ingest_example_files(&files);
-                            }
-                        }
-                    });
-                },
-            );
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if primary_button(ui, "+ New", &p).clicked() {
-                    self.start_new_blank_automation();
-                }
-
-                // Quiet Templates menu button
-                let tpl_id = ui.make_persistent_id("templates_popup_menu");
-                let tpl_btn = subtle_button(ui, "Templates", &p);
-                egui::Popup::menu(&tpl_btn)
-                    .id(tpl_id)
-                    .show(|ui| {
-                        ui.set_min_width(240.0);
-                        for tpl in builtin_templates() {
-                            if ui.button(tpl.name).on_hover_text(tpl.summary).clicked() {
-                                let mut r = (tpl.build)();
-                                r.enabled = false;
-                                r.scope = self.ctrl.config.default_scope();
-                                self.active_draft = Some(DraftAutomation {
-                                    goal_text: r.name.clone(),
-                                    examples: Vec::new(),
-                                    clues: Vec::new(),
-                                    explanation: r.description.clone(),
-                                    rule: r,
-                                });
-                                self.selection = Some(Selection::Draft);
-                                self.inspector.tab = InspectorTab::Inspector;
-                                self.inspector.invalidate_preview();
-                                ui.close();
-                            }
-                        }
-                    });
-            });
-        });
-
-        ui.add_space(18.0);
-
-        // Bold 26px Inter Display Heading (Spotifast-grade hierarchy)
+        // Bold 25px Inter Display Heading (Spotifast-grade hierarchy)
         let title_str = match &self.folder_filter {
             Some(fid) => self
                 .ctrl
@@ -802,28 +880,14 @@ impl FilbertApp {
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(&title_str)
-                    .font(font_bold(26.0))
+                    .font(font_bold(25.0))
                     .color(p.text_primary),
             );
-            if !self.command_input.trim().is_empty() {
-                ui.add_space(8.0);
-                if subtle_button(
-                    ui,
-                    &format!("Create rule: \"{}\"", crate::inspector::truncate(self.command_input.trim(), 28)),
-                    &p,
-                )
-                .clicked()
-                {
-                    let g = self.command_input.clone();
-                    self.create_draft_from_goal(&g);
-                }
-            }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Scrollable Quiet Typographic Automation Rows
-        let query = self.command_input.trim().to_lowercase();
+        // Scrollable Quiet Typographic Automation Rows (never hidden while composing in header!)
         let folders_snap = self.ctrl.config.folders.clone();
 
         let mut toggle_changes: Vec<(usize, bool)> = Vec::new();
@@ -872,17 +936,6 @@ impl FilbertApp {
                         StateFilter::Active if !rule.enabled => continue,
                         StateFilter::Paused if rule.enabled => continue,
                         _ => {}
-                    }
-                    if !query.is_empty() {
-                        let hay = format!(
-                            "{} {} {}",
-                            rule.name.to_lowercase(),
-                            rule.description.to_lowercase(),
-                            rule.scope_label(&folders_snap).to_lowercase()
-                        );
-                        if !hay.contains(&query) {
-                            continue;
-                        }
                     }
 
                     visible_count += 1;
@@ -1136,14 +1189,15 @@ impl FilbertApp {
             // Left: Live watcher status dot + metrics (click toggles pause/start)
             let (dot_col, status_txt) = match &self.daemon_status {
                 Some(st) if st.paused => (p.warn, "Watcher paused  ·  click to resume".to_string()),
-                Some(st) => {
+                Some(_) => {
+                    let active_cnt = self.ctrl.config.active_rules_count();
                     let total_handled: u64 = self.ctrl.state.rule_match_counts.values().sum();
                     (
                         p.ok,
                         format!(
                             "Watcher active  ·  {} automation{}  ·  {total_handled} files organized",
-                            st.active_rules,
-                            if st.active_rules == 1 { "" } else { "s" }
+                            active_cnt,
+                            if active_cnt == 1 { "" } else { "s" }
                         ),
                     )
                 }
@@ -1231,12 +1285,26 @@ impl eframe::App for FilbertApp {
         self.poll_background_tasks(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
+        handle_borderless_window_resize(&ctx);
 
         let p = self.palette;
 
+        // Integrated Borderless CSD Top Header Bar (replaces redundant OS titlebar!)
+        egui::Panel::top("filbert_top_header")
+            .exact_size(48.0)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.rail_bg)
+                    .inner_margin(egui::Margin::symmetric(14, 6)),
+            )
+            .show(ui, |ui| {
+                self.render_integrated_header_bar(ui);
+            });
+
         // Full-width Bottom Status Bar (Spotifast anchor)
         egui::Panel::bottom("filbert_bottom_bar")
-            .exact_size(40.0)
+            .exact_size(38.0)
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
@@ -1255,13 +1323,13 @@ impl eframe::App for FilbertApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.rail_bg)
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
             )
             .show(ui, |ui| {
                 self.render_left_rail(ui);
             });
 
-        // Zone 3: Right-Hand Inspector Panel (shown on Automations view whenever a draft or rule is selected)
+        // Zone 3: Spacious, Resizable Right-Hand Rule Builder / Inspector Panel
         let show_inspector = self.nav == NavPage::Automations
             && (self.active_draft.is_some() || !self.ctrl.config.automations.is_empty());
 
@@ -1277,8 +1345,9 @@ impl eframe::App for FilbertApp {
 
             let mut insp_outcome = InspectorOutcome::None;
             egui::Panel::right("filbert_right_inspector")
-                .exact_size(340.0)
-                .resizable(false)
+                .default_size(392.0)
+                .size_range(350.0..=520.0)
+                .resizable(true)
                 .show_separator_line(true)
                 .frame(
                     egui::Frame::new()
@@ -1337,6 +1406,12 @@ impl eframe::App for FilbertApp {
             // Handle Inspector actions
             match insp_outcome {
                 InspectorOutcome::None | InspectorOutcome::ModifiedRule => {}
+                InspectorOutcome::PickExampleFile => {
+                    self.pick_example_files_dialog();
+                }
+                InspectorOutcome::ApplyQuickGoal(goal) => {
+                    self.create_draft_from_goal(&goal);
+                }
                 InspectorOutcome::EnableDraft => {
                     if let Some(mut draft) = self.active_draft.take() {
                         draft.rule.enabled = true;
@@ -1589,5 +1664,78 @@ impl eframe::App for FilbertApp {
         if is_hovering_files {
             render_drop_overlay(&ctx, &p);
         }
+
+        // Crisp 1px outer silhouette border around borderless window when not maximized
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !is_max {
+            let screen = ctx.content_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::from(ctx.viewport_id()).with("csd_outer_border"),
+            ))
+            .rect_stroke(
+                screen,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, p.border_strong),
+                StrokeKind::Inside,
+            );
+        }
     }
 }
+
+/// Enable smooth 8-direction edge and corner window resizing for our borderless CSD window.
+fn handle_borderless_window_resize(ctx: &egui::Context) {
+    let (is_max, pos, pressed, rect) = ctx.input(|i| {
+        (
+            i.viewport().maximized.unwrap_or(false),
+            i.pointer.hover_pos(),
+            i.pointer.primary_pressed(),
+            i.viewport_rect(),
+        )
+    });
+    if is_max {
+        return;
+    }
+    let Some(pos) = pos else {
+        return;
+    };
+
+    let edge = 5.0;
+    let corner = 12.0;
+    let left = pos.x - rect.left() <= edge;
+    let right = rect.right() - pos.x <= edge;
+    let top = pos.y - rect.top() <= edge;
+    let bottom = rect.bottom() - pos.y <= edge;
+    let near_left = pos.x - rect.left() <= corner;
+    let near_right = rect.right() - pos.x <= corner;
+    let near_top = pos.y - rect.top() <= corner;
+    let near_bottom = rect.bottom() - pos.y <= corner;
+
+    let dir = if (top && near_left) || (left && near_top) {
+        Some((egui::ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+    } else if (top && near_right) || (right && near_top) {
+        Some((egui::ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+    } else if (bottom && near_left) || (left && near_bottom) {
+        Some((egui::ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+    } else if (bottom && near_right) || (right && near_bottom) {
+        Some((egui::ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+    } else if left {
+        Some((egui::ResizeDirection::West, CursorIcon::ResizeHorizontal))
+    } else if right {
+        Some((egui::ResizeDirection::East, CursorIcon::ResizeHorizontal))
+    } else if top {
+        Some((egui::ResizeDirection::North, CursorIcon::ResizeVertical))
+    } else if bottom {
+        Some((egui::ResizeDirection::South, CursorIcon::ResizeVertical))
+    } else {
+        None
+    };
+
+    if let Some((resize_dir, cursor)) = dir {
+        ctx.set_cursor_icon(cursor);
+        if pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+        }
+    }
+}
+
