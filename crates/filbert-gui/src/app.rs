@@ -639,7 +639,7 @@ impl FilbertApp {
             let right_controls_w = 276.0;
             let bar_w = (ui.available_width() - right_controls_w).clamp(240.0, 520.0);
             let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(bar_w, 33.0), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(bar_w, 32.0), egui::Sense::hover());
             ui.painter()
                 .rect_filled(bar_rect, CornerRadius::same(16), p.input_bg);
             ui.painter().rect_stroke(
@@ -651,7 +651,7 @@ impl FilbertApp {
 
             let has_text = !self.command_input.trim().is_empty();
             ui.scope_builder(
-                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(11.0, 3.0))),
+                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(11.0, 0.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         icon_widget(
@@ -661,13 +661,15 @@ impl FilbertApp {
                             if has_text { p.accent } else { p.text_muted },
                         );
                         ui.add_space(2.0);
-                        let tail_w = if has_text { 86.0 } else { 28.0 };
+                        let tail_w = if has_text { 76.0 } else { 28.0 };
                         let input_w = (ui.available_width() - tail_w).max(110.0);
-                        let resp = ui.add(
+                        let resp = ui.add_sized(
+                            [input_w, bar_rect.height()],
                             egui::TextEdit::singleline(&mut self.command_input)
                                 .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::ZERO)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .font(font_regular(12.8))
-                                .desired_width(input_w)
                                 .hint_text("Describe a rule (e.g. Delete old eBay labels) or drop a file…"),
                         );
                         if self.focus_command_bar {
