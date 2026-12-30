@@ -1558,7 +1558,7 @@ fn render_live_match_card(
                 ui,
                 &format!(
                     "{match_count} match{}",
-                    if match_count == 1 { "es" } else { "" }
+                    if match_count == 1 { "" } else { "es" }
                 ),
                 p.ok,
                 p.ok_soft,

@@ -315,8 +315,56 @@ pub fn window_control_button(
         };
         ui.painter()
             .circle_filled(rect.center(), rect.width() * 0.5, bg);
-        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(11.5));
-        draw_icon(ui.painter(), icon_rect, icon, fg);
+        let c = rect.center();
+        let cx = c.x.round();
+        let cy = c.y.round();
+        let stroke = Stroke::new(1.35, fg);
+        match icon {
+            Icon::WindowMinimize => {
+                ui.painter()
+                    .line_segment([Pos2::new(cx - 4.0, cy), Pos2::new(cx + 4.0, cy)], stroke);
+            }
+            Icon::WindowMaximize => {
+                let sq = Rect::from_min_max(
+                    Pos2::new(cx - 4.0, cy - 4.0),
+                    Pos2::new(cx + 4.0, cy + 4.0),
+                );
+                ui.painter()
+                    .rect_stroke(sq, CornerRadius::same(1), stroke, StrokeKind::Inside);
+            }
+            Icon::WindowRestore => {
+                let front = Rect::from_min_max(
+                    Pos2::new(cx - 4.0, cy - 2.0),
+                    Pos2::new(cx + 2.0, cy + 4.0),
+                );
+                ui.painter()
+                    .rect_stroke(front, CornerRadius::same(1), stroke, StrokeKind::Inside);
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - 2.0, cy - 2.0),
+                        Pos2::new(cx - 2.0, cy - 4.0),
+                        Pos2::new(cx + 4.0, cy - 4.0),
+                        Pos2::new(cx + 4.0, cy + 2.0),
+                        Pos2::new(cx + 2.0, cy + 2.0),
+                    ],
+                    stroke,
+                ));
+            }
+            Icon::X => {
+                ui.painter().line_segment(
+                    [Pos2::new(cx - 3.5, cy - 3.5), Pos2::new(cx + 3.5, cy + 3.5)],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [Pos2::new(cx + 3.5, cy - 3.5), Pos2::new(cx - 3.5, cy + 3.5)],
+                    stroke,
+                );
+            }
+            other => {
+                let icon_rect = Rect::from_center_size(c, Vec2::splat(12.0));
+                draw_icon(ui.painter(), icon_rect, other, fg);
+            }
+        }
     }
     resp.on_hover_text(tooltip)
 }

@@ -328,19 +328,19 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
         }
         Icon::WindowMinimize => {
-            seg(painter, rect, 6.5, 12.5, 17.5, 12.5, stroke);
+            seg(painter, rect, 5.0, 12.0, 19.0, 12.0, stroke);
         }
         Icon::WindowMaximize => {
-            let r = Rect::from_min_max(pt(rect, 6.5, 6.5), pt(rect, 17.5, 17.5));
-            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let r = Rect::from_min_max(pt(rect, 5.0, 5.0), pt(rect, 19.0, 19.0));
+            painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
         }
         Icon::WindowRestore => {
-            let front = Rect::from_min_max(pt(rect, 5.5, 8.5), pt(rect, 15.0, 18.0));
-            painter.rect_stroke(front, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let front = Rect::from_min_max(pt(rect, 4.5, 7.5), pt(rect, 16.0, 19.0));
+            painter.rect_stroke(front, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
             poly(
                 painter,
                 rect,
-                &[(9.0, 8.5), (9.0, 5.5), (18.5, 5.5), (18.5, 15.0), (15.0, 15.0)],
+                &[(8.5, 7.5), (8.5, 4.5), (19.5, 4.5), (19.5, 15.5), (16.0, 15.5)],
                 false,
                 stroke,
             );
