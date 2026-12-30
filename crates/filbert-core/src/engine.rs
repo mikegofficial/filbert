@@ -175,6 +175,59 @@ fn eval_group(
     }
 }
 
+fn format_condition_description(cond: &Condition) -> String {
+    if !cond.operator.needs_value() {
+        return format!("{} {}", cond.target.label(), cond.operator.label());
+    }
+    match cond.target {
+        ConditionTarget::Kind => {
+            let want = cond.value.trim().to_lowercase();
+            let label = crate::metadata::FileKind::ALL
+                .iter()
+                .find(|k| k.key() == want || k.label().eq_ignore_ascii_case(&want))
+                .map(|k| k.label())
+                .unwrap_or(cond.value.trim());
+            format!("{} {} {label}", cond.target.label(), cond.operator.label())
+        }
+        ConditionTarget::Size => format!(
+            "{} {} {} {}",
+            cond.target.label(),
+            cond.operator.label(),
+            cond.value.trim(),
+            cond.size_unit.label()
+        ),
+        ConditionTarget::DateAdded
+        | ConditionTarget::DateModified
+        | ConditionTarget::DateAccessed
+        | ConditionTarget::DateLastMatched
+            if matches!(
+                cond.operator,
+                Operator::OlderThan | Operator::NewerThan | Operator::InTheLast
+            ) =>
+        {
+            format!(
+                "{} {} {} {}",
+                cond.target.label(),
+                cond.operator.label(),
+                cond.value.trim(),
+                cond.time_unit.label()
+            )
+        }
+        ConditionTarget::SubfileCount => format!(
+            "{} {} {}",
+            cond.target.label(),
+            cond.operator.label(),
+            cond.value.trim()
+        ),
+        _ => format!(
+            "{} {} \"{}\"",
+            cond.target.label(),
+            cond.operator.label(),
+            cond.value
+        ),
+    }
+}
+
 fn eval_condition(
     cond: &Condition,
     meta: &FileMetadata,
@@ -183,18 +236,7 @@ fn eval_condition(
     allow_shell: bool,
     captures: &mut HashMap<String, String>,
 ) -> ConditionTrace {
-    let desc = format!(
-        "{} {} {}",
-        cond.target.label(),
-        cond.operator.label(),
-        if cond.operator.needs_value() {
-            format!("\"{}\"", cond.value)
-        } else {
-            String::new()
-        }
-    )
-    .trim()
-    .to_string();
+    let desc = format_condition_description(cond);
 
     let (matched, actual, error) = match cond.target {
         ConditionTarget::Name => eval_string_condition(
@@ -267,14 +309,26 @@ fn eval_condition(
             (ok, if joined.is_empty() { "(none)".into() } else { joined }, None)
         }
         ConditionTarget::Contents => {
+            let mut fail_reason: Option<&'static str> = None;
             if text_cache.is_none() {
-                *text_cache = Some(meta.read_text_preview());
+                match meta.read_text_preview_detailed() {
+                    Ok(txt) => *text_cache = Some(Some(txt)),
+                    Err(reason) => {
+                        *text_cache = Some(None);
+                        fail_reason = Some(reason);
+                    }
+                }
             }
             let Some(Some(content)) = text_cache.as_ref() else {
+                let reason = fail_reason.unwrap_or_else(|| {
+                    meta.read_text_preview_detailed()
+                        .err()
+                        .unwrap_or("(unreadable or binary)")
+                });
                 return ConditionTrace {
                     description: desc,
                     matched: false,
-                    actual: "(unreadable or binary)".into(),
+                    actual: reason.into(),
                     error: None,
                 };
             };
@@ -451,10 +505,37 @@ fn eval_string_condition(
     anchored_pattern: bool,
     captures: &mut HashMap<String, String>,
 ) -> (bool, String, Option<String>) {
-    let preview = if actual.chars().count() > 60 {
-        format!("{}…", actual.chars().take(60).collect::<String>())
+    // Collapse newlines/tabs/runs of whitespace so multi-line file contents render cleanly
+    // on a single compact line in Live Rule Preview.
+    let mut collapsed = String::with_capacity(64);
+    let mut prev_ws = false;
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for ch in actual.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                if char_count >= 60 {
+                    truncated = true;
+                    break;
+                }
+                collapsed.push(' ');
+                char_count += 1;
+                prev_ws = true;
+            }
+        } else {
+            if char_count >= 60 {
+                truncated = true;
+                break;
+            }
+            collapsed.push(ch);
+            char_count += 1;
+            prev_ws = false;
+        }
+    }
+    let preview = if truncated {
+        format!("{}…", collapsed.trim_end())
     } else {
-        actual.to_string()
+        collapsed
     };
 
     let (ok, err) = match op {
@@ -1147,5 +1228,93 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(res.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn trace_descriptions_include_units_and_human_kind_labels() {
+        let kind_cond = Condition {
+            target: ConditionTarget::Kind,
+            operator: Operator::Is,
+            value: "pdf".into(),
+            ..Condition::default()
+        };
+        assert_eq!(format_condition_description(&kind_cond), "Kind is PDF");
+
+        let size_cond = Condition {
+            target: ConditionTarget::Size,
+            operator: Operator::GreaterThan,
+            value: "10".into(),
+            size_unit: SizeUnit::Megabytes,
+            ..Condition::default()
+        };
+        assert_eq!(
+            format_condition_description(&size_cond),
+            "Size is greater than 10 MB"
+        );
+
+        let date_cond = Condition {
+            target: ConditionTarget::DateModified,
+            operator: Operator::OlderThan,
+            value: "24".into(),
+            time_unit: TimeUnit::Hours,
+            ..Condition::default()
+        };
+        assert_eq!(
+            format_condition_description(&date_cond),
+            "Date Modified is older than 24 hours"
+        );
+    }
+
+    #[test]
+    fn contents_trace_collapses_multiline_whitespace_into_single_line() {
+        let tmp = tempdir().unwrap();
+        let md_path = tmp.path().join("notes.md");
+        fs::write(
+            &md_path,
+            "# Spotify Dock Preview\n\n\tStep 1:\n\nRun the setup script   now\n",
+        )
+        .unwrap();
+
+        let mut rule = Rule::new("Test");
+        rule.root_group = ConditionGroup {
+            mode: MatchMode::All,
+            items: vec![ConditionNode::Leaf(Condition {
+                target: ConditionTarget::Contents,
+                operator: Operator::Contains,
+                value: "ebay".into(),
+                ..Condition::default()
+            })],
+            ..ConditionGroup::default()
+        };
+
+        let meta = FileMetadata::from_path(&md_path).unwrap();
+        let mut cache = None;
+        let eval = evaluate_rule(&rule, &meta, None, &mut cache);
+        assert!(!eval.matched);
+        assert_eq!(eval.traces.len(), 1);
+        let actual = &eval.traces[0].actual;
+        assert!(!actual.contains('\n'), "actual contained newline: {actual:?}");
+        assert!(!actual.contains('\r'), "actual contained CR: {actual:?}");
+        assert!(!actual.contains('\t'), "actual contained tab: {actual:?}");
+        assert!(actual.starts_with("# Spotify Dock Preview Step 1:"));
+    }
+
+    #[test]
+    fn read_text_preview_detailed_reports_clear_diagnostics() {
+        let tmp = tempdir().unwrap();
+        let bin_path = tmp.path().join("blob.bin");
+        fs::write(&bin_path, [0u8, 159, 146, 150, 0, 255]).unwrap();
+        let bin_meta = FileMetadata::from_path(&bin_path).unwrap();
+        assert_eq!(bin_meta.read_text_preview_detailed(), Err("(binary file)"));
+
+        let pdf_path = tmp.path().join("empty.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let pdf_meta = FileMetadata::from_path(&pdf_path).unwrap();
+        let err = pdf_meta.read_text_preview_detailed().unwrap_err();
+        assert_ne!(err, "(unreadable or binary)");
+        assert!(
+            err.contains("PDF") || err.contains("poppler"),
+            "unexpected PDF diagnostic: {err}"
+        );
     }
 }

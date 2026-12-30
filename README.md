@@ -50,7 +50,7 @@ Filbert splits automation into two lightweight Rust binaries:
 sudo dnf install gtk4-devel libadwaita-devel dbus-devel cmake cargo rust gcc pkg-config libnotify poppler-utils
 ```
 
-*(Note: `dbus-devel` enables FreeDesktop Secret Service key storage for the optional AI Assistant, `libnotify` enables desktop notifications, and `poppler-utils` enables PDF text matching via `pdftotext`.)*
+*(Note: `dbus-devel` enables FreeDesktop Secret Service key storage for the optional AI Assistant, `libnotify` enables desktop notifications, `poppler-utils` enables PDF text/metadata matching, and optional `tesseract` enables local OCR fallback for image-only/scanned PDFs such as rasterized shipping labels.)*
 
 ### 2. Clone, build & install
 

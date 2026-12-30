@@ -21,6 +21,7 @@ Requires:       gtk4 >= 4.12
 Requires:       libadwaita >= 1.5
 Recommends:     libnotify
 Recommends:     poppler-utils
+Suggests:       tesseract
 
 %description
 Filbert is a native Wayland/GTK4 Linux automated file organizer inspired by

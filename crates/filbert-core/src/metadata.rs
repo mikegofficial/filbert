@@ -236,8 +236,14 @@ impl FileMetadata {
     /// Reads up to 256 KB of plain text from supported files for content matching.
     /// Avoids slurping large binaries or blocking on huge media files.
     pub fn read_text_preview(&self) -> Option<String> {
+        self.read_text_preview_detailed().ok()
+    }
+
+    /// Reads up to 256 KB of searchable text from supported files, returning a
+    /// human-readable diagnostic reason when no text could be extracted.
+    pub fn read_text_preview_detailed(&self) -> Result<String, &'static str> {
         if self.is_dir {
-            return None;
+            return Err("(folder)");
         }
         let max_bytes = 256 * 1024;
         // Skip obvious binary media/archive formats unless we can inspect text.
@@ -252,26 +258,27 @@ impl FileMetadata {
                 | FileKind::AppImage
                 | FileKind::Font
         ) {
-            return None;
+            return Err("(binary media/archive file)");
         }
 
-        // For PDFs, try external `pdftotext` when available (poppler-utils is preinstalled on Fedora).
+        // For PDFs, extract selectable text (`pdftotext`), PDF metadata (`pdfinfo`),
+        // and fall back to optional OCR (`pdftoppm` + `tesseract`) for image-only PDFs
+        // such as rasterized shipping labels.
         if self.kind == FileKind::Pdf {
-            if let Some(txt) = extract_pdf_text(&self.path, max_bytes) {
-                return Some(txt);
-            }
-            return None;
+            return extract_pdf_text_detailed(&self.path, max_bytes);
         }
 
-        let file = fs::File::open(&self.path).ok()?;
+        let file = fs::File::open(&self.path).map_err(|_| "(unreadable file)")?;
         let mut buf = Vec::new();
-        file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+        file.take(max_bytes as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| "(unreadable file)")?;
         // Quick binary sniff: reject if NUL byte appears in first 1KB.
         let check_len = buf.len().min(1024);
         if buf[..check_len].contains(&0) {
-            return None;
+            return Err("(binary file)");
         }
-        Some(String::from_utf8_lossy(&buf).to_string())
+        Ok(String::from_utf8_lossy(&buf).to_string())
     }
 }
 
@@ -374,19 +381,129 @@ pub fn run_command_with_timeout(
     }
 }
 
-fn extract_pdf_text(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut cmd = std::process::Command::new("pdftotext");
-    cmd.arg("-q").arg("-l").arg("5").arg(path).arg("-");
-    let output =
-        run_command_with_timeout(cmd, std::time::Duration::from_secs(10), max_bytes).ok()?;
+fn extract_pdf_metadata(path: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("pdfinfo");
+    cmd.arg(path);
+    let output = run_command_with_timeout(cmd, std::time::Duration::from_secs(5), 32 * 1024).ok()?;
     if !output.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if s.is_empty() {
+    let mut kept = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        for key in ["Title:", "Subject:", "Keywords:", "Author:", "Creator:", "Producer:"] {
+            if let Some(rest) = line.strip_prefix(key) {
+                let val = rest.trim();
+                if !val.is_empty() {
+                    kept.push(val.to_string());
+                }
+            }
+        }
+    }
+    if kept.is_empty() {
         None
     } else {
-        Some(s)
+        Some(kept.join(" "))
+    }
+}
+
+/// Optional OCR fallback for scanned / image-only PDFs (e.g. rasterized shipping labels).
+/// Uses `pdftoppm` (poppler-utils) + `tesseract` when both are installed, rendering page 1
+/// into a temporary PNG that is immediately deleted.
+fn extract_pdf_ocr_page1(path: &Path, max_bytes: usize) -> Result<String, std::io::ErrorKind> {
+    let tmp_dir = std::env::temp_dir();
+    let stem = format!("filbert-ocr-{}", uuid::Uuid::new_v4());
+    let prefix = tmp_dir.join(&stem);
+    let png_path = tmp_dir.join(format!("{stem}.png"));
+
+    let mut ppm = std::process::Command::new("pdftoppm");
+    ppm.args(["-png", "-r", "150", "-f", "1", "-l", "1", "-singlefile"])
+        .arg(path)
+        .arg(&prefix);
+    match run_command_with_timeout(ppm, std::time::Duration::from_secs(12), 4096) {
+        Ok(out) if out.status.success() && png_path.exists() => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&png_path);
+            return Err(std::io::ErrorKind::Other);
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&png_path);
+            return Err(e.kind());
+        }
+    }
+
+    let mut tess = std::process::Command::new("tesseract");
+    tess.arg(&png_path).arg("stdout").args(["--psm", "6"]);
+    let res = run_command_with_timeout(tess, std::time::Duration::from_secs(15), max_bytes);
+    let _ = fs::remove_file(&png_path);
+
+    match res {
+        Ok(out) if out.status.success() => {
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(txt)
+        }
+        Ok(_) => Err(std::io::ErrorKind::Other),
+        Err(e) => Err(e.kind()),
+    }
+}
+
+fn extract_pdf_text_detailed(path: &Path, max_bytes: usize) -> Result<String, &'static str> {
+    let mut cmd = std::process::Command::new("pdftotext");
+    cmd.arg("-q").arg("-l").arg("5").arg(path).arg("-");
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut pdftotext_missing = false;
+    let mut had_selectable_text = false;
+
+    match run_command_with_timeout(cmd, std::time::Duration::from_secs(10), max_bytes) {
+        Ok(output) if output.status.success() => {
+            let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !s.is_empty() {
+                had_selectable_text = true;
+                parts.push(s);
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            pdftotext_missing = true;
+        }
+        Err(_) => {}
+    }
+
+    // If no selectable text layer was found (common on rasterized shipping labels / scans),
+    // try optional page-1 OCR via pdftoppm + tesseract when installed.
+    let mut ocr_missing = false;
+    if !had_selectable_text && !pdftotext_missing {
+        match extract_pdf_ocr_page1(path, max_bytes) {
+            Ok(ocr_txt) if !ocr_txt.is_empty() => parts.push(ocr_txt),
+            Err(std::io::ErrorKind::NotFound) => ocr_missing = true,
+            _ => {}
+        }
+    }
+
+    // Also include PDF document metadata (/Title, /Creator, /Producer, etc.) so
+    // creator/title labels remain searchable even on minimal/image PDFs.
+    if let Some(meta_txt) = extract_pdf_metadata(path) {
+        parts.push(meta_txt);
+    }
+
+    if !parts.is_empty() {
+        let mut combined = parts.join("\n");
+        if combined.len() > max_bytes {
+            let mut end = max_bytes;
+            while end > 0 && !combined.is_char_boundary(end) {
+                end -= 1;
+            }
+            combined.truncate(end);
+        }
+        return Ok(combined);
+    }
+
+    if pdftotext_missing {
+        Err("(install poppler-utils for PDF text)")
+    } else if ocr_missing {
+        Err("(image-only PDF — no text layer; install tesseract for OCR)")
+    } else {
+        Err("(PDF has no readable text)")
     }
 }
 

@@ -201,3 +201,38 @@ button.nav-row-active:hover {
     border: 1px solid alpha(currentColor, 0.10);
     background-color: alpha(currentColor, 0.025);
 }
+
+/* Crisp fixed-height circular status & step badges that never stretch vertically */
+.trace-icon-badge {
+    border-radius: 999px;
+    padding: 0;
+    font-size: 11px;
+    font-weight: 700;
+    min-width: 22px;
+    min-height: 22px;
+}
+
+.step-badge {
+    border-radius: 999px;
+    padding: 0 5px;
+    font-size: 11.5px;
+    font-weight: 700;
+    min-width: 14px;
+    min-height: 24px;
+}
+
+/* Framed case-sensitivity toggle button ("Aa") */
+togglebutton.case-toggle {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 0 8px;
+    min-width: 34px;
+    min-height: 30px;
+}
+
+button.compact-btn {
+    padding: 2px 10px;
+    min-height: 28px;
+    font-size: 12.5px;
+}
+

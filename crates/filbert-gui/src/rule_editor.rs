@@ -27,17 +27,33 @@ pub fn open_rule_editor<F>(
 ) where
     F: Fn(Rule) + 'static,
 {
+    let folder_files = Rc::new(RefCell::new(list_sorted_folder_files(&folder_path)));
+    let initial_sample = pick_smart_sample_file(&folder_files.borrow(), &initial_rule);
     let rule_rc = Rc::new(RefCell::new(initial_rule));
     let on_save = Rc::new(on_save);
-    let preview_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(pick_sample_file(&folder_path)));
+    let preview_file: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(initial_sample));
 
     let win = adw::Window::builder()
         .title(if is_new { "New Rule" } else { "Edit Rule" })
         .transient_for(parent)
         .modal(true)
-        .default_width(880)
-        .default_height(760)
+        .default_width(860)
+        .default_height(740)
         .build();
+
+    // Allow Escape to cancel/close the modal cleanly.
+    {
+        let w = win.clone();
+        let key_ctrl = gtk4::EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk4::gdk::Key::Escape {
+                w.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        win.add_controller(key_ctrl);
+    }
 
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let header = adw::HeaderBar::new();
@@ -67,7 +83,7 @@ pub fn open_rule_editor<F>(
     error_banner.set_visible(false);
     content.append(&error_banner);
 
-    // Basics card: Name, Description, Enabled, Max Subfolder Depth.
+    // Basics card: Name, Description, Enabled, and conditional Max Subfolder Depth.
     let basics_group = adw::PreferencesGroup::builder()
         .title("Rule Details")
         .build();
@@ -88,6 +104,13 @@ pub fn open_rule_editor<F>(
     depth_row.set_title("Max Subfolder Depth");
     depth_row.set_subtitle("Limit when using \"Run rules on subfolder contents\"");
     depth_row.set_value(rule_rc.borrow().max_subfolder_depth as f64);
+    depth_row.set_visible(
+        rule_rc
+            .borrow()
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::DescendSubfolders)),
+    );
 
     basics_group.add(&name_row);
     basics_group.add(&desc_row);
@@ -156,14 +179,29 @@ pub fn open_rule_editor<F>(
     let prev_title = gtk4::Label::builder()
         .label("Live Rule Preview")
         .xalign(0.0)
-        .hexpand(true)
         .build();
     prev_title.add_css_class("heading");
     prev_hdr.append(&prev_title);
 
+    let folder_summary_badge = gtk4::Label::new(None);
+    folder_summary_badge.add_css_class("count-badge");
+    folder_summary_badge.set_valign(gtk4::Align::Center);
+    folder_summary_badge.set_visible(false);
+    prev_hdr.append(&folder_summary_badge);
+
+    let prev_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    prev_spacer.set_hexpand(true);
+    prev_hdr.append(&prev_spacer);
+
+    let prev_file_btn = gtk4::Button::from_icon_name("go-previous-symbolic");
+    prev_file_btn.set_tooltip_text(Some("Previous file in folder"));
+    let next_file_btn = gtk4::Button::from_icon_name("go-next-symbolic");
+    next_file_btn.set_tooltip_text(Some("Next file in folder"));
     let pick_file_btn = gtk4::Button::with_label("Choose File…");
     let refresh_prev_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     refresh_prev_btn.set_tooltip_text(Some("Re-evaluate preview"));
+    prev_hdr.append(&prev_file_btn);
+    prev_hdr.append(&next_file_btn);
     prev_hdr.append(&pick_file_btn);
     prev_hdr.append(&refresh_prev_btn);
     preview_card.append(&prev_hdr);
@@ -185,10 +223,58 @@ pub fn open_rule_editor<F>(
     {
         let rule_rc = Rc::clone(&rule_rc);
         let preview_file = Rc::clone(&preview_file);
+        let folder_files_rc = Rc::clone(&folder_files);
         let preview_results = preview_results.clone();
+        let folder_summary_badge = folder_summary_badge.clone();
+        let prev_btn_ref = prev_file_btn.clone();
+        let next_btn_ref = next_file_btn.clone();
         let folder_name = folder_name.clone();
         let f: Rc<dyn Fn()> = Rc::new(move || {
             clear_box(&preview_results);
+            let rule = rule_rc.borrow().clone();
+            let files_list = folder_files_rc.borrow();
+            let total_files = files_list.len();
+            prev_btn_ref.set_sensitive(total_files > 1);
+            next_btn_ref.set_sensitive(total_files > 1);
+
+            // Show live folder-wide match summary when rules don't invoke slow Contents/Shell
+            // extraction on every keystroke; for Contents rules, show the folder file count.
+            if total_files > 0 {
+                if !rule_uses_expensive_checks(&rule) {
+                    let sample_cap = total_files.min(100);
+                    let mut hits = 0usize;
+                    for p in files_list.iter().take(sample_cap) {
+                        if let Ok(m) = FileMetadata::from_path(p) {
+                            let mut tc = None;
+                            if filbert_core::engine::evaluate_rule_safe(&rule, &m, None, &mut tc, false)
+                                .matched
+                            {
+                                hits += 1;
+                            }
+                        }
+                    }
+                    let label = if total_files > sample_cap {
+                        format!("Matches {hits} of first {sample_cap} files")
+                    } else {
+                        format!("Matches {hits} of {total_files} in {folder_name}")
+                    };
+                    folder_summary_badge.set_text(&label);
+                    folder_summary_badge.remove_css_class("badge-match");
+                    folder_summary_badge.remove_css_class("badge-error");
+                    if hits > 0 {
+                        folder_summary_badge.add_css_class("badge-match");
+                    }
+                    folder_summary_badge.set_visible(true);
+                } else {
+                    folder_summary_badge.set_text(&format!("{total_files} files in {folder_name}"));
+                    folder_summary_badge.remove_css_class("badge-match");
+                    folder_summary_badge.remove_css_class("badge-error");
+                    folder_summary_badge.set_visible(true);
+                }
+            } else {
+                folder_summary_badge.set_visible(false);
+            }
+
             let Some(ref file_path) = *preview_file.borrow() else {
                 let lbl = gtk4::Label::builder()
                     .label("No sample file selected. Click \"Choose File…\" to test this rule live.")
@@ -209,13 +295,18 @@ pub fn open_rule_editor<F>(
                 return;
             };
 
-            let rule = rule_rc.borrow().clone();
             let mut text_cache = None;
             let eval = evaluate_rule(&rule, &meta, None, &mut text_cache);
 
+            let pos_hint = files_list
+                .iter()
+                .position(|p| p == file_path)
+                .map(|i| format!("  ({}/{})", i + 1, total_files))
+                .unwrap_or_default();
+
             let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
             let file_lbl = gtk4::Label::builder()
-                .label(format!("Testing: {}", meta.full_name))
+                .label(format!("Testing: {}{}", meta.full_name, pos_hint))
                 .xalign(0.0)
                 .hexpand(true)
                 .ellipsize(gtk4::pango::EllipsizeMode::Middle)
@@ -229,6 +320,7 @@ pub fn open_rule_editor<F>(
                 "NO MATCH"
             }));
             badge.add_css_class("count-badge");
+            badge.set_valign(gtk4::Align::Center);
             badge.add_css_class(if eval.matched {
                 "badge-match"
             } else {
@@ -238,23 +330,34 @@ pub fn open_rule_editor<F>(
             preview_results.append(&top);
 
             for tr in &eval.traces {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
                 let icon = gtk4::Label::new(Some(if tr.matched { "✓" } else { "✗" }));
+                icon.add_css_class("trace-icon-badge");
                 icon.add_css_class(if tr.matched { "badge-match" } else { "badge-error" });
-                icon.add_css_class("count-badge");
+                icon.set_valign(gtk4::Align::Start);
+                icon.set_halign(gtk4::Align::Center);
                 row.append(&icon);
 
                 let text = if let Some(err) = &tr.error {
                     format!("{} — error: {err}", tr.description)
+                } else if tr.actual.starts_with('(') && tr.actual.ends_with(')') && tr.actual.len() > 2 {
+                    format!(
+                        "{}  — {}",
+                        tr.description,
+                        &tr.actual[1..tr.actual.len() - 1]
+                    )
                 } else {
                     format!("{}  (actual: {})", tr.description, tr.actual)
                 };
                 let lbl = gtk4::Label::builder()
                     .label(text)
                     .xalign(0.0)
+                    .hexpand(true)
                     .wrap(true)
+                    .wrap_mode(gtk4::pango::WrapMode::WordChar)
                     .build();
                 lbl.add_css_class("caption");
+                lbl.set_valign(gtk4::Align::Center);
                 row.append(&lbl);
                 preview_results.append(&row);
             }
@@ -338,17 +441,27 @@ pub fn open_rule_editor<F>(
         *render_conds_fn.borrow_mut() = Some(f);
     }
 
-    // Action list renderer
+    // Action list renderer (also toggles Max Subfolder Depth visibility)
     {
         let rule_rc = Rc::clone(&rule_rc);
         let actions_host = actions_host.clone();
+        let depth_row_ref = depth_row.clone();
         let render_acts_ref = Rc::clone(&render_acts_fn);
         let render_prev_ref = Rc::clone(&render_preview_fn);
         let win_weak = win.downgrade();
 
         let f: Rc<dyn Fn()> = Rc::new(move || {
             clear_box(&actions_host);
-            let actions_len = rule_rc.borrow().actions.len();
+            let (actions_len, has_descend) = {
+                let r = rule_rc.borrow();
+                (
+                    r.actions.len(),
+                    r.actions
+                        .iter()
+                        .any(|a| matches!(a, Action::DescendSubfolders)),
+                )
+            };
+            depth_row_ref.set_visible(has_descend);
             if actions_len == 0 {
                 let empty = gtk4::Label::builder()
                     .label("No actions yet. Click \"+ Add Action\" to choose what Filbert should do.")
@@ -431,6 +544,57 @@ pub fn open_rule_editor<F>(
         });
     }
 
+    // Prev / Next sample file stepper in Live Preview
+    {
+        let preview_file = Rc::clone(&preview_file);
+        let folder_files_rc = Rc::clone(&folder_files);
+        let rp = Rc::clone(&render_preview_fn);
+        prev_file_btn.connect_clicked(move |_| {
+            let files = folder_files_rc.borrow();
+            if files.is_empty() {
+                return;
+            }
+            let next_path = {
+                let cur = preview_file.borrow();
+                let idx = cur
+                    .as_ref()
+                    .and_then(|p| files.iter().position(|f| f == p))
+                    .unwrap_or(0);
+                let prev_idx = if idx == 0 { files.len() - 1 } else { idx - 1 };
+                files[prev_idx].clone()
+            };
+            drop(files);
+            *preview_file.borrow_mut() = Some(next_path);
+            if let Some(f) = rp.borrow().as_ref() {
+                f();
+            }
+        });
+    }
+    {
+        let preview_file = Rc::clone(&preview_file);
+        let folder_files_rc = Rc::clone(&folder_files);
+        let rp = Rc::clone(&render_preview_fn);
+        next_file_btn.connect_clicked(move |_| {
+            let files = folder_files_rc.borrow();
+            if files.is_empty() {
+                return;
+            }
+            let next_path = {
+                let cur = preview_file.borrow();
+                let idx = cur
+                    .as_ref()
+                    .and_then(|p| files.iter().position(|f| f == p))
+                    .unwrap_or(0);
+                let next_idx = (idx + 1) % files.len();
+                files[next_idx].clone()
+            };
+            drop(files);
+            *preview_file.borrow_mut() = Some(next_path);
+            if let Some(f) = rp.borrow().as_ref() {
+                f();
+            }
+        });
+    }
     // Choose sample file for Live Preview
     {
         let win_c = win.clone();
@@ -457,8 +621,22 @@ pub fn open_rule_editor<F>(
         });
     }
     {
+        let folder_files_rc = Rc::clone(&folder_files);
+        let preview_file = Rc::clone(&preview_file);
+        let rule_rc = Rc::clone(&rule_rc);
+        let folder_path = folder_path.clone();
         let rp = Rc::clone(&render_preview_fn);
         refresh_prev_btn.connect_clicked(move |_| {
+            let refreshed = list_sorted_folder_files(&folder_path);
+            let keep_current = preview_file
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.exists());
+            if !keep_current {
+                let sample = pick_smart_sample_file(&refreshed, &rule_rc.borrow());
+                *preview_file.borrow_mut() = sample;
+            }
+            *folder_files_rc.borrow_mut() = refreshed;
             if let Some(f) = rp.borrow().as_ref() {
                 f();
             }
@@ -518,6 +696,11 @@ pub fn open_rule_editor<F>(
     win.present();
 }
 
+struct RowSizeGroups {
+    target: gtk4::SizeGroup,
+    operator: gtk4::SizeGroup,
+}
+
 fn build_group_widget(
     rule_rc: &Rc<RefCell<Rule>>,
     path: Vec<usize>,
@@ -562,9 +745,11 @@ fn build_group_widget(
     hdr.append(&suffix);
 
     let add_cond_btn = gtk4::Button::with_label("+ Condition");
-    add_cond_btn.add_css_class("flat");
+    add_cond_btn.add_css_class("compact-btn");
+    add_cond_btn.set_valign(gtk4::Align::Center);
     let add_group_btn = gtk4::Button::with_label("+ Group");
-    add_group_btn.add_css_class("flat");
+    add_group_btn.add_css_class("compact-btn");
+    add_group_btn.set_valign(gtk4::Align::Center);
     hdr.append(&add_cond_btn);
     if path.len() < 3 {
         hdr.append(&add_group_btn);
@@ -635,6 +820,12 @@ fn build_group_widget(
         });
     }
 
+    // Align Target and Operator columns across sibling condition rows
+    let size_groups = RowSizeGroups {
+        target: gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal),
+        operator: gtk4::SizeGroup::new(gtk4::SizeGroupMode::Horizontal),
+    };
+
     // Render child conditions & nested groups
     for (idx, item) in group.items.iter().enumerate() {
         let mut child_path = path.clone();
@@ -645,6 +836,7 @@ fn build_group_widget(
                     rule_rc,
                     child_path,
                     cond.clone(),
+                    &size_groups,
                     Rc::clone(&render_conds_ref),
                     Rc::clone(&render_prev_ref),
                 );
@@ -670,6 +862,7 @@ fn build_condition_row(
     rule_rc: &Rc<RefCell<Rule>>,
     path: Vec<usize>,
     cond: Condition,
+    size_groups: &RowSizeGroups,
     render_conds_ref: RebuildFn,
     render_prev_ref: RebuildFn,
 ) -> gtk4::Box {
@@ -687,6 +880,7 @@ fn build_condition_row(
         .position(|t| *t == cond.target)
         .unwrap_or(0);
     target_dd.set_selected(t_idx as u32);
+    size_groups.target.add_widget(&target_dd);
     row.append(&target_dd);
 
     // Operator dropdown
@@ -698,6 +892,7 @@ fn build_condition_row(
     );
     let o_idx = ops.iter().position(|o| *o == cond.operator).unwrap_or(0);
     op_dd.set_selected(o_idx as u32);
+    size_groups.operator.add_widget(&op_dd);
     row.append(&op_dd);
 
     // Value editor adapted to target & operator
@@ -729,9 +924,17 @@ fn build_condition_row(
             });
             row.append(&k_dd);
         } else {
+            let is_relative_date = cond.target.is_date()
+                && matches!(
+                    cond.operator,
+                    Operator::OlderThan | Operator::NewerThan | Operator::InTheLast
+                );
+            let is_compact_num =
+                cond.target.is_size() || cond.target == ConditionTarget::SubfileCount || is_relative_date;
+
             let entry = gtk4::Entry::builder()
                 .text(&cond.value)
-                .hexpand(true)
+                .hexpand(!is_compact_num)
                 .placeholder_text(match cond.target {
                     ConditionTarget::PassesShellScript => "e.g. grep -q invoice \"$FILBERT_FILE\"",
                     ConditionTarget::DateAdded
@@ -749,6 +952,10 @@ fn build_condition_row(
                     _ => "value…",
                 })
                 .build();
+            if is_compact_num {
+                entry.set_width_chars(6);
+                entry.set_max_width_chars(10);
+            }
             if cond.operator.uses_pattern() || cond.target == ConditionTarget::PassesShellScript {
                 entry.add_css_class("monospace");
             }
@@ -789,12 +996,7 @@ fn build_condition_row(
                     }
                 });
                 row.append(&u_dd);
-            } else if cond.target.is_date()
-                && matches!(
-                    cond.operator,
-                    Operator::OlderThan | Operator::NewerThan | Operator::InTheLast
-                )
-            {
+            } else if is_relative_date {
                 let units: Vec<&str> = TimeUnit::ALL.iter().map(|u| u.label()).collect();
                 let u_dd = gtk4::DropDown::new(
                     Some(gtk4::StringList::new(&units)),
@@ -818,6 +1020,12 @@ fn build_condition_row(
                 });
                 row.append(&u_dd);
             }
+
+            if is_compact_num {
+                let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                spacer.set_hexpand(true);
+                row.append(&spacer);
+            }
         }
     } else {
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -840,7 +1048,8 @@ fn build_condition_row(
         let aa_btn = gtk4::ToggleButton::with_label("Aa");
         aa_btn.set_tooltip_text(Some("Match case"));
         aa_btn.set_active(cond.case_sensitive);
-        aa_btn.add_css_class("flat");
+        aa_btn.add_css_class("case-toggle");
+        aa_btn.set_valign(gtk4::Align::Center);
         let r_c = Rc::clone(rule_rc);
         let p_c = path.clone();
         let rp = Rc::clone(&render_prev_ref);
@@ -857,6 +1066,7 @@ fn build_condition_row(
 
     let del_btn = gtk4::Button::from_icon_name("list-remove-symbolic");
     del_btn.add_css_class("flat");
+    del_btn.set_valign(gtk4::Align::Center);
     del_btn.set_tooltip_text(Some("Remove condition"));
     {
         let r_c = Rc::clone(rule_rc);
@@ -974,10 +1184,12 @@ fn build_action_card(
         .map(|(_, l)| *l)
         .unwrap_or("Action");
 
-    let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let num_badge = gtk4::Label::new(Some(&format!("{}", idx + 1)));
-    num_badge.add_css_class("count-badge");
+    num_badge.add_css_class("step-badge");
     num_badge.add_css_class("badge-accent");
+    num_badge.set_valign(gtk4::Align::Center);
+    num_badge.set_halign(gtk4::Align::Center);
     hdr.append(&num_badge);
 
     let title = gtk4::Label::builder()
@@ -1488,13 +1700,91 @@ fn clear_box(b: &gtk4::Box) {
     }
 }
 
-fn pick_sample_file(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.filter_map(|e| e.ok()) {
-        let p = entry.path();
-        if p.is_file() {
-            return Some(p);
+fn list_sorted_folder_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort_by(|a, b| {
+        let name_a = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name_b = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let hidden_a = name_a.starts_with('.');
+        let hidden_b = name_b.starts_with('.');
+        hidden_a
+            .cmp(&hidden_b)
+            .then_with(|| name_a.to_lowercase().cmp(&name_b.to_lowercase()))
+    });
+    files
+}
+
+fn collect_kind_and_ext_hints(group: &ConditionGroup, kinds: &mut Vec<FileKind>, exts: &mut Vec<String>) {
+    for item in &group.items {
+        match item {
+            ConditionNode::Leaf(c) => {
+                if c.target == ConditionTarget::Kind && c.operator == Operator::Is {
+                    if let Some(k) = FileKind::ALL
+                        .iter()
+                        .copied()
+                        .find(|k| k.key().eq_ignore_ascii_case(&c.value) || k.label().eq_ignore_ascii_case(&c.value))
+                    {
+                        kinds.push(k);
+                    }
+                } else if c.target == ConditionTarget::Extension && c.operator == Operator::Is {
+                    let ext = c.value.trim().trim_start_matches('.').to_lowercase();
+                    if !ext.is_empty() {
+                        exts.push(ext);
+                    }
+                }
+            }
+            ConditionNode::Group(sub) => collect_kind_and_ext_hints(sub, kinds, exts),
         }
     }
-    None
+}
+
+fn pick_smart_sample_file(files: &[PathBuf], rule: &Rule) -> Option<PathBuf> {
+    if files.is_empty() {
+        return None;
+    }
+    let mut kinds = Vec::new();
+    let mut exts = Vec::new();
+    collect_kind_and_ext_hints(&rule.root_group, &mut kinds, &mut exts);
+
+    if !kinds.is_empty() || !exts.is_empty() {
+        for p in files {
+            let ext_match = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+                .is_some_and(|e| exts.iter().any(|want| want == &e));
+            if ext_match {
+                return Some(p.clone());
+            }
+            if !kinds.is_empty() {
+                if let Ok(meta) = FileMetadata::from_path(p) {
+                    if kinds.contains(&meta.kind) {
+                        return Some(p.clone());
+                    }
+                }
+            }
+        }
+    }
+    files.first().cloned()
+}
+
+fn group_uses_expensive_checks(group: &ConditionGroup) -> bool {
+    group.items.iter().any(|item| match item {
+        ConditionNode::Leaf(c) => matches!(
+            c.target,
+            ConditionTarget::Contents | ConditionTarget::PassesShellScript
+        ),
+        ConditionNode::Group(sub) => group_uses_expensive_checks(sub),
+    })
+}
+
+fn rule_uses_expensive_checks(rule: &Rule) -> bool {
+    group_uses_expensive_checks(&rule.root_group)
 }
