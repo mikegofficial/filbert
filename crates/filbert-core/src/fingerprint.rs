@@ -524,7 +524,24 @@ pub fn synthesize_draft_from_goal_and_examples(
             explanation_parts.push(format!("Matched by filename prefix \"{prefix}\""));
         }
     } else if !goal_trimmed.is_empty() {
-        // No dropped examples: infer semantic / keyword match from plain-English goal.
+        // No dropped examples: check for a specific file extension first (e.g. "Move GIF files"
+        // should match .gif specifically rather than every .png/.jpg image!), then semantic matchers.
+        if let Some(ext) = infer_specific_extension(&goal_lower) {
+            // Replace generic Kind condition with precise Extension condition when user named a format
+            // (keep Pdf as Kind == pdf since it's 1:1 and idiomatic).
+            if ext != "pdf" {
+                conditions.retain(|n| {
+                    !matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Kind)
+                });
+                conditions.push(ConditionNode::Leaf(Condition::new(
+                    ConditionTarget::Extension,
+                    Operator::Is,
+                    ext.clone(),
+                )));
+                explanation_parts.push(format!("Matched .{ext} files"));
+            }
+        }
+
         if let Some((target, op, val, note)) = infer_goal_matcher(&goal_lower, goal_trimmed) {
             if target == ConditionTarget::AiSmartMatch {
                 used_ai_smart_match = true;
@@ -538,8 +555,8 @@ pub fn synthesize_draft_from_goal_and_examples(
         }
     }
 
-    // 3. Parse optional age threshold from goal (e.g., "older than 24 hours", "after 7 days").
-    //    If the user simply says "old" / "stale" without a number (e.g. "delete old ebay labels"),
+    // 3. Parse optional age threshold from goal (e.g., "older than 24 hours", "older than a week",
+    //    "more than 24 hours old"). If the user simply says "old" / "stale" without a number,
     //    add a sensible default age check they can tweak in one click.
     if let Some((op, num, unit)) = parse_time_threshold(&goal_lower) {
         conditions.push(ConditionNode::Leaf(Condition::with_time(
@@ -548,9 +565,10 @@ pub fn synthesize_draft_from_goal_and_examples(
             num.to_string(),
             unit,
         )));
-    } else if goal_lower.split(|c: char| !c.is_alphanumeric()).any(|w| {
-        matches!(w, "old" | "older" | "stale" | "expired" | "aging")
-    }) {
+    } else if goal_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "old" | "older" | "stale" | "expired" | "aging"))
+    {
         let (num, unit) = if goal_lower.contains("label") {
             ("24", TimeUnit::Hours)
         } else {
@@ -574,22 +592,23 @@ pub fn synthesize_draft_from_goal_and_examples(
         )));
     }
 
-    // Guarantee at least one condition so the draft is immediately valid.
+    // Guarantee at least one safe, non-surprising condition so the draft is valid.
     if conditions.is_empty() {
+        let fallback_kind = inferred_kind.unwrap_or(FileKind::Document);
         conditions.push(ConditionNode::Leaf(Condition::new(
             ConditionTarget::Kind,
             Operator::Is,
-            FileKind::Pdf.key(),
+            fallback_kind.key(),
         )));
     }
 
-    // 5. Infer action(s) from goal.
-    let actions = infer_actions(&goal_lower, inferred_kind, examples);
+    // 5. Infer action(s) from goal — strictly non-destructive unless user explicitly asked to trash/delete!
+    let actions = infer_actions(goal_trimmed, &goal_lower, inferred_kind, examples);
 
     // 6. Craft a clean, human-readable automation title.
     let name = derive_rule_title(goal_trimmed, examples, &actions, inferred_kind);
     let explanation = if explanation_parts.is_empty() {
-        "Built from your goal — click any pill below to adjust.".into()
+        "Built from your goal — click any step to adjust.".into()
     } else {
         explanation_parts.join(" · ")
     };
@@ -620,6 +639,138 @@ pub fn synthesize_draft_from_goal_and_examples(
     }
 }
 
+/// Hint extracted from natural-language source clauses such as `"from downloads"`,
+/// `"on desktop"`, `"in documents"`, or `"across all folders"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceFolderHint {
+    AllWatched,
+    FolderPath(PathBuf),
+}
+
+/// Extract an explicit source/watched folder hint from a plain-English goal so prompts like
+/// `"Delete screenshots on Desktop"` or `"Move movie files ... from downloads"` automatically
+/// target the right watched folder instead of blindly using the default scope.
+pub fn infer_source_folder_from_goal(goal: &str) -> Option<SourceFolderHint> {
+    static RE_ALL: OnceLock<Regex> = OnceLock::new();
+    static RE_SRC: OnceLock<Regex> = OnceLock::new();
+
+    let lower = goal.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+
+    let re_all = RE_ALL.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:across|in|from)\s+all\s+(?:watched\s+)?(?:folders|directories)\b|\beverywhere\b")
+            .unwrap()
+    });
+    if re_all.is_match(&lower) {
+        return Some(SourceFolderHint::AllWatched);
+    }
+
+    // Avoid misreading "put X in Movies" (where "in" introduces destination, not source).
+    let starts_with_put = lower.starts_with("put ") || lower.starts_with("place ");
+    let has_to = lower.contains(" to ") || lower.contains(" into ");
+
+    let re_src = RE_SRC.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(from|in|on|inside|within)\s+(?:the\s+|my\s+)?(~/[A-Za-z0-9._/-]+|downloads?|desktop|documents?|docs|pictures?|photos?|videos?|movies?|music)(?:\s+folder|\s+directory)?\b",
+        )
+        .unwrap()
+    });
+
+    for caps in re_src.captures_iter(goal.trim()) {
+        let prep = caps.get(1)?.as_str().to_ascii_lowercase();
+        if starts_with_put && !has_to && prep == "in" {
+            continue;
+        }
+        let raw_folder = caps.get(2)?.as_str().trim();
+        let resolved = resolve_standard_or_home_folder(raw_folder);
+        return Some(SourceFolderHint::FolderPath(resolved));
+    }
+    None
+}
+
+fn has_word(haystack_lower: &str, word: &str) -> bool {
+    haystack_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == word)
+}
+
+/// Detect when a prompt asks for a specific file extension (e.g. `"Move GIF files"`, `".mkv"`,
+/// `"Delete zip files"`) without false-matching verbs like `"Zip old logs"` or `"move"` -> `"mov"`.
+fn infer_specific_extension(goal_lower: &str) -> Option<String> {
+    let first_word = goal_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+
+    // Map token -> canonical extension (strictly whole-token matches so "move"/"movie" != "mov").
+    const EXT_TOKENS: &[(&str, &str)] = &[
+        ("gif", "gif"),
+        ("gifs", "gif"),
+        ("png", "png"),
+        ("pngs", "png"),
+        ("jpg", "jpg"),
+        ("jpeg", "jpeg"),
+        ("webp", "webp"),
+        ("svg", "svg"),
+        ("svgs", "svg"),
+        ("heic", "heic"),
+        ("mp4", "mp4"),
+        ("mp4s", "mp4"),
+        ("mkv", "mkv"),
+        ("mkvs", "mkv"),
+        ("mov", "mov"),
+        ("avi", "avi"),
+        ("webm", "webm"),
+        ("mp3", "mp3"),
+        ("mp3s", "mp3"),
+        ("flac", "flac"),
+        ("wav", "wav"),
+        ("ogg", "ogg"),
+        ("m4a", "m4a"),
+        ("zip", "zip"),
+        ("zips", "zip"),
+        ("7z", "7z"),
+        ("rar", "rar"),
+        ("tgz", "tgz"),
+        ("iso", "iso"),
+        ("isos", "iso"),
+        ("rpm", "rpm"),
+        ("rpms", "rpm"),
+        ("deb", "deb"),
+        ("debs", "deb"),
+        ("appimage", "appimage"),
+        ("appimages", "appimage"),
+        ("csv", "csv"),
+        ("csvs", "csv"),
+        ("tsv", "tsv"),
+        ("xlsx", "xlsx"),
+        ("xls", "xls"),
+        ("docx", "docx"),
+        ("pptx", "pptx"),
+        ("epub", "epub"),
+        ("epubs", "epub"),
+        ("json", "json"),
+        ("toml", "toml"),
+        ("yaml", "yaml"),
+        ("yml", "yml"),
+        ("txt", "txt"),
+        ("md", "md"),
+    ];
+
+    for (tok, ext) in EXT_TOKENS {
+        // Don't treat leading verb "zip ..." ("zip old screenshots") as filtering for .zip files.
+        if *ext == "zip" && first_word == "zip" && !goal_lower.contains("zip file") {
+            continue;
+        }
+        if has_word(goal_lower, tok) {
+            return Some((*ext).to_string());
+        }
+    }
+    None
+}
+
 fn infer_kind(examples: &[ExampleInspection], goal_lower: &str) -> Option<FileKind> {
     if !examples.is_empty() {
         let first = examples[0].meta.kind;
@@ -627,32 +778,150 @@ fn infer_kind(examples: &[ExampleInspection], goal_lower: &str) -> Option<FileKi
             return Some(first);
         }
     }
-    if goal_lower.contains("pdf") || goal_lower.contains("label") || goal_lower.contains("invoice") {
+    if has_word(goal_lower, "pdf")
+        || has_word(goal_lower, "pdfs")
+        || goal_lower.contains("label")
+        || goal_lower.contains("invoice")
+        || goal_lower.contains("receipt")
+    {
         return Some(FileKind::Pdf);
     }
     if goal_lower.contains("screenshot")
-        || goal_lower.contains("image")
-        || goal_lower.contains("photo")
-        || goal_lower.contains("png")
-        || goal_lower.contains("jpg")
+        || has_word(goal_lower, "image")
+        || has_word(goal_lower, "images")
+        || has_word(goal_lower, "photo")
+        || has_word(goal_lower, "photos")
+        || has_word(goal_lower, "picture")
+        || has_word(goal_lower, "pictures")
+        || has_word(goal_lower, "png")
+        || has_word(goal_lower, "jpg")
+        || has_word(goal_lower, "jpeg")
+        || has_word(goal_lower, "gif")
+        || has_word(goal_lower, "gifs")
+        || has_word(goal_lower, "webp")
+        || has_word(goal_lower, "heic")
+        || has_word(goal_lower, "svg")
     {
-        return Some(FileKind::Image);
+        // Note: avoid inferring Image solely from destination "to Pictures" when another kind matched first,
+        // so check Video/Audio/Archive/etc. before generic folder nouns if needed — handled below when
+        // video/movie/audio/archive keywords appear!
     }
-    if goal_lower.contains("video") || goal_lower.contains("movie") || goal_lower.contains("mp4") {
+    if has_word(goal_lower, "video")
+        || has_word(goal_lower, "videos")
+        || has_word(goal_lower, "movie")
+        || has_word(goal_lower, "movies")
+        || has_word(goal_lower, "film")
+        || has_word(goal_lower, "films")
+        || has_word(goal_lower, "clip")
+        || has_word(goal_lower, "clips")
+        || has_word(goal_lower, "mp4")
+        || has_word(goal_lower, "mkv")
+        || has_word(goal_lower, "mov")
+        || has_word(goal_lower, "webm")
+        || has_word(goal_lower, "avi")
+    {
         return Some(FileKind::Video);
     }
-    if goal_lower.contains("audio") || goal_lower.contains("music") || goal_lower.contains("mp3") {
+    if has_word(goal_lower, "audio")
+        || has_word(goal_lower, "music")
+        || has_word(goal_lower, "song")
+        || has_word(goal_lower, "songs")
+        || has_word(goal_lower, "podcast")
+        || has_word(goal_lower, "podcasts")
+        || has_word(goal_lower, "mp3")
+        || has_word(goal_lower, "flac")
+        || has_word(goal_lower, "wav")
+        || has_word(goal_lower, "m4a")
+    {
         return Some(FileKind::Audio);
     }
+    if has_word(goal_lower, "appimage") || has_word(goal_lower, "appimages") {
+        return Some(FileKind::AppImage);
+    }
+    if has_word(goal_lower, "iso")
+        || has_word(goal_lower, "isos")
+        || goal_lower.contains("disk image")
+    {
+        return Some(FileKind::DiskImage);
+    }
     if goal_lower.contains("installer")
-        || goal_lower.contains("rpm")
-        || goal_lower.contains("appimage")
-        || goal_lower.contains("flatpak")
+        || has_word(goal_lower, "rpm")
+        || has_word(goal_lower, "rpms")
+        || has_word(goal_lower, "deb")
+        || has_word(goal_lower, "debs")
+        || has_word(goal_lower, "flatpak")
     {
         return Some(FileKind::Installer);
     }
-    if goal_lower.contains("archive") || goal_lower.contains("zip") || goal_lower.contains("tar") {
+    if has_word(goal_lower, "archive")
+        || has_word(goal_lower, "archives")
+        || has_word(goal_lower, "zip")
+        || has_word(goal_lower, "zips")
+        || has_word(goal_lower, "tar")
+        || has_word(goal_lower, "tarball")
+        || has_word(goal_lower, "7z")
+        || has_word(goal_lower, "rar")
+    {
         return Some(FileKind::Archive);
+    }
+    if has_word(goal_lower, "spreadsheet")
+        || has_word(goal_lower, "spreadsheets")
+        || has_word(goal_lower, "csv")
+        || has_word(goal_lower, "xlsx")
+        || has_word(goal_lower, "xls")
+    {
+        return Some(FileKind::Spreadsheet);
+    }
+    if has_word(goal_lower, "presentation")
+        || has_word(goal_lower, "presentations")
+        || has_word(goal_lower, "slides")
+        || has_word(goal_lower, "pptx")
+    {
+        return Some(FileKind::Presentation);
+    }
+    if has_word(goal_lower, "ebook")
+        || has_word(goal_lower, "ebooks")
+        || has_word(goal_lower, "epub")
+        || has_word(goal_lower, "docx")
+    {
+        return Some(FileKind::Document);
+    }
+    if has_word(goal_lower, "font") || has_word(goal_lower, "fonts") {
+        return Some(FileKind::Font);
+    }
+    if has_word(goal_lower, "text")
+        || has_word(goal_lower, "note")
+        || has_word(goal_lower, "notes")
+        || has_word(goal_lower, "markdown")
+        || has_word(goal_lower, "txt")
+        || has_word(goal_lower, "log")
+        || has_word(goal_lower, "logs")
+    {
+        return Some(FileKind::Text);
+    }
+    if goal_lower.contains("screenshot")
+        || has_word(goal_lower, "image")
+        || has_word(goal_lower, "images")
+        || has_word(goal_lower, "photo")
+        || has_word(goal_lower, "photos")
+        || has_word(goal_lower, "picture")
+        || has_word(goal_lower, "pictures")
+        || has_word(goal_lower, "png")
+        || has_word(goal_lower, "jpg")
+        || has_word(goal_lower, "jpeg")
+        || has_word(goal_lower, "gif")
+        || has_word(goal_lower, "gifs")
+        || has_word(goal_lower, "webp")
+        || has_word(goal_lower, "heic")
+        || has_word(goal_lower, "svg")
+    {
+        return Some(FileKind::Image);
+    }
+    if has_word(goal_lower, "document") || has_word(goal_lower, "documents") {
+        // Only infer Document kind if "documents" wasn't solely the destination ("to Documents")
+        if !goal_lower.contains("to documents") && !goal_lower.contains("into documents") {
+            return Some(FileKind::Document);
+        }
     }
     None
 }
@@ -826,7 +1095,11 @@ fn derive_smart_match_description(goal_trimmed: &str, examples: &[ExampleInspect
         {
             return "shipping label".into();
         }
-        return format!("{} document like {}", ex.meta.kind.label(), redact_filename(&ex.meta.full_name));
+        return format!(
+            "{} document like {}",
+            ex.meta.kind.label(),
+            redact_filename(&ex.meta.full_name)
+        );
     }
     "matching document".into()
 }
@@ -837,13 +1110,13 @@ fn extract_subject_phrase(goal: &str) -> String {
 
     let re_lead = RE_STRIP_LEAD.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:please\s+)?(?:automatically\s+)?(?:trash|delete|remove|move|sort|file|organize|archive|rename|clean\s+up)\s+(?:all\s+|my\s+|any\s+|old\s+)?",
+            r"(?i)^(?:please\s+)?(?:automatically\s+)?(?:trash|delete|remove|move|copy|put|send|sort|file|organize|archive|rename|clean\s+up)\s+(?:all\s+|my\s+|any\s+|old\s+)?",
         )
         .unwrap()
     });
     let re_tail = RE_STRIP_TAIL.get_or_init(|| {
         Regex::new(
-            r"(?i)\s+(?:older\s+than|newer\s+than|after|from\s+downloads|in\s+downloads|to\s+trash|into\s+.*|to\s+~/.*).*$",
+            r"(?i)\s+(?:older\s+than|more\s+than|newer\s+than|after|from\s+\S+|in\s+\S+|on\s+\S+|to\s+.*|into\s+.*)$",
         )
         .unwrap()
     });
@@ -858,41 +1131,82 @@ fn extract_subject_phrase(goal: &str) -> String {
     }
 }
 
+fn word_or_digits_to_u64(s: &str) -> Option<u64> {
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "a" | "an" | "one" => Some(1),
+        "two" | "couple" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "fourteen" => Some(14),
+        "twenty-four" => Some(24),
+        "thirty" => Some(30),
+        _ => None,
+    }
+}
+
 fn parse_time_threshold(goal_lower: &str) -> Option<(Operator, u64, TimeUnit)> {
     static RE_TIME: OnceLock<Regex> = OnceLock::new();
+    if goal_lower.contains("fortnight") {
+        return Some((Operator::OlderThan, 2, TimeUnit::Weeks));
+    }
     let re = RE_TIME.get_or_init(|| {
         Regex::new(
-            r"(?i)(older\s+than|after|past|newer\s+than|in\s+the\s+last)?\s*(\d{1,4})\s*(minutes?|mins?|hours?|hrs?|h|days?|d|weeks?|wks?|w|months?|mos?)\b",
+            r"(?i)\b(older\s+than|more\s+than|over|at\s+least|after|past|newer\s+than|less\s+than|within|in\s+the\s+last)?\s*(\d{1,4}|twenty-four|fourteen|thirty|twelve|eleven|ten|nine|eight|seven|six|five|four|three|two|one|an|a)\s*(minutes?|mins?|hours?|hrs?|h|days?|d|weeks?|wks?|w|months?|mos?)\b(\s+old)?",
         )
         .unwrap()
     });
-    let caps = re.captures(goal_lower)?;
-    let qualifier = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-    // Require either an age qualifier or "old" in the prompt so "4x6" or dates aren't misread.
-    if qualifier.is_empty() && !goal_lower.contains("old") && !goal_lower.contains("age") {
-        return None;
+    for caps in re.captures_iter(goal_lower) {
+        let qualifier = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+        let num_raw = caps.get(2)?.as_str();
+        let has_trailing_old = caps.get(4).is_some();
+        // Avoid matching bare "a day" or bare numbers like "4x6" unless an age qualifier or "old" is present.
+        if qualifier.is_empty()
+            && !has_trailing_old
+            && !goal_lower.contains("old")
+            && !goal_lower.contains("age")
+        {
+            continue;
+        }
+        // If num_raw is "a" or "an", require an explicit age qualifier ("older than a week") or trailing "old" ("a week old").
+        if matches!(num_raw, "a" | "an") && qualifier.is_empty() && !has_trailing_old {
+            continue;
+        }
+        let Some(num) = word_or_digits_to_u64(num_raw) else {
+            continue;
+        };
+        let unit_raw = caps.get(3)?.as_str().to_ascii_lowercase();
+        let unit = if unit_raw.starts_with("min") {
+            TimeUnit::Minutes
+        } else if unit_raw.starts_with('h') {
+            TimeUnit::Hours
+        } else if unit_raw.starts_with('d') {
+            TimeUnit::Days
+        } else if unit_raw.starts_with('w') {
+            TimeUnit::Weeks
+        } else {
+            TimeUnit::Months
+        };
+        let op = if qualifier.contains("newer") || qualifier.contains("less") {
+            Operator::NewerThan
+        } else if qualifier.contains("last") || qualifier.contains("within") {
+            Operator::InTheLast
+        } else {
+            Operator::OlderThan
+        };
+        return Some((op, num, unit));
     }
-    let num: u64 = caps.get(2)?.as_str().parse().ok()?;
-    let unit_raw = caps.get(3)?.as_str().to_ascii_lowercase();
-    let unit = if unit_raw.starts_with("min") {
-        TimeUnit::Minutes
-    } else if unit_raw.starts_with('h') {
-        TimeUnit::Hours
-    } else if unit_raw.starts_with('d') {
-        TimeUnit::Days
-    } else if unit_raw.starts_with('w') {
-        TimeUnit::Weeks
-    } else {
-        TimeUnit::Months
-    };
-    let op = if qualifier.contains("newer") {
-        Operator::NewerThan
-    } else if qualifier.contains("last") {
-        Operator::InTheLast
-    } else {
-        Operator::OlderThan
-    };
-    Some((op, num, unit))
+    None
 }
 
 fn parse_size_threshold(goal_lower: &str) -> Option<(Operator, String, SizeUnit)> {
@@ -921,57 +1235,332 @@ fn parse_size_threshold(goal_lower: &str) -> Option<(Operator, String, SizeUnit)
     Some((op, num, unit))
 }
 
+/// Extract an explicit destination folder phrase from natural language such as:
+/// - `"Move movie files to the movies folder from downloads"` -> `Some("movies")`
+/// - `"Move GIF files to Pictures"` -> `Some("Pictures")`
+/// - `"Copy invoices from Downloads into ~/Documents/Finance/2027"` -> `Some("~/Documents/Finance/2027")`
+/// - `"Put mp3 files in Music"` -> `Some("Music")`
+fn extract_destination_phrase(goal_raw: &str, goal_lower: &str) -> Option<String> {
+    static RE_TO_DEST: OnceLock<Regex> = OnceLock::new();
+    static RE_PUT_IN: OnceLock<Regex> = OnceLock::new();
+    static RE_TRAIL_CLAUSE: OnceLock<Regex> = OnceLock::new();
+
+    let re_to = RE_TO_DEST.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:to|into|onto)\s+(.+)$").unwrap()
+    });
+    let re_put = RE_PUT_IN.get_or_init(|| {
+        Regex::new(r"(?i)^(?:please\s+)?(?:automatically\s+)?(?:put|place)\s+.+?\s+(?:in|inside)\s+(.+)$")
+            .unwrap()
+    });
+    let re_trail = RE_TRAIL_CLAUSE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\s+(?:from|in|on|inside|within|across|older\s+than|newer\s+than|more\s+than|less\s+than|after|over|under|larger\s+than|bigger\s+than|smaller\s+than|when|if)\b.*$",
+        )
+        .unwrap()
+    });
+
+    let raw_match = if let Some(caps) = re_to.captures(goal_raw.trim()) {
+        caps.get(1).map(|m| m.as_str())
+    } else if (goal_lower.starts_with("put ") || goal_lower.starts_with("place "))
+        && !goal_lower.contains(" to ")
+    {
+        re_put
+            .captures(goal_raw.trim())
+            .and_then(|c| c.get(1).map(|m| m.as_str()))
+    } else {
+        None
+    }?;
+
+    let stripped = re_trail.replace(raw_match, "");
+    let mut cand = stripped
+        .trim()
+        .trim_matches(['"', '\'', '.', ',', ';', '!'])
+        .trim();
+
+    for lead in ["the ", "my ", "our ", "a ", "an ", "folder ", "directory "] {
+        if cand.len() > lead.len() && cand[..lead.len()].eq_ignore_ascii_case(lead) {
+            cand = cand[lead.len()..].trim();
+        }
+    }
+    for tail in [" folder", " directory", " dir"] {
+        if cand.len() > tail.len()
+            && cand[cand.len() - tail.len()..].eq_ignore_ascii_case(tail)
+        {
+            cand = cand[..cand.len() - tail.len()].trim();
+        }
+    }
+
+    let lower_cand = cand.to_ascii_lowercase();
+    if cand.is_empty()
+        || matches!(
+            lower_cand.as_str(),
+            "trash" | "the trash" | "recycle bin" | "garbage" | "bin" | "zip"
+        )
+    {
+        return None;
+    }
+
+    Some(cand.to_string())
+}
+
+/// Resolve a natural folder name or path (including macOS/Linux XDG aliases like `"movies"` ->
+/// `~/Movies` if present on disk, else `~/Videos` via `dirs::video_dir()`) into a real `PathBuf`.
+pub fn resolve_standard_or_home_folder(dest_raw: &str) -> PathBuf {
+    let trimmed = dest_raw.trim().trim_matches('/');
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    if dest_raw.trim().starts_with("~/") {
+        let rel = dest_raw.trim().trim_start_matches("~/");
+        return sanitize_join(&home, rel);
+    }
+    if dest_raw.trim() == "~" {
+        return home;
+    }
+    if dest_raw.trim().starts_with('/') {
+        return PathBuf::from(dest_raw.trim());
+    }
+
+    let (first, rest) = match trimmed.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (trimmed, None),
+    };
+
+    let base = match first.to_ascii_lowercase().as_str() {
+        // macOS/Hazel users frequently say "Movies" while Fedora/XDG uses ~/Videos:
+        // honor ~/Movies if the user actually has that directory, otherwise use XDG Videos!
+        "movies" | "movie" | "films" | "film" => {
+            let movies_dir = home.join("Movies");
+            if movies_dir.is_dir() {
+                movies_dir
+            } else {
+                dirs::video_dir().unwrap_or_else(|| home.join("Videos"))
+            }
+        }
+        "videos" | "video" => dirs::video_dir().unwrap_or_else(|| home.join("Videos")),
+        "pictures" | "picture" | "photos" | "photo" | "images" => {
+            dirs::picture_dir().unwrap_or_else(|| home.join("Pictures"))
+        }
+        "screenshots" | "screenshot" => {
+            let top = home.join("Screenshots");
+            if top.is_dir() {
+                top
+            } else {
+                dirs::picture_dir()
+                    .unwrap_or_else(|| home.join("Pictures"))
+                    .join("Screenshots")
+            }
+        }
+        "gifs" | "gif" => dirs::picture_dir()
+            .unwrap_or_else(|| home.join("Pictures"))
+            .join("GIFs"),
+        "music" | "audio" | "songs" | "podcasts" => {
+            dirs::audio_dir().unwrap_or_else(|| home.join("Music"))
+        }
+        "documents" | "document" | "docs" | "doc" => {
+            dirs::document_dir().unwrap_or_else(|| home.join("Documents"))
+        }
+        "desktop" => dirs::desktop_dir().unwrap_or_else(|| home.join("Desktop")),
+        "downloads" | "download" => {
+            dirs::download_dir().unwrap_or_else(|| home.join("Downloads"))
+        }
+        "invoices" | "invoice" => dirs::document_dir()
+            .unwrap_or_else(|| home.join("Documents"))
+            .join("Invoices"),
+        "receipts" | "receipt" => dirs::document_dir()
+            .unwrap_or_else(|| home.join("Documents"))
+            .join("Receipts"),
+        "finance" | "finances" | "statements" => dirs::document_dir()
+            .unwrap_or_else(|| home.join("Documents"))
+            .join("Finance"),
+        "taxes" | "tax" => dirs::document_dir()
+            .unwrap_or_else(|| home.join("Documents"))
+            .join("Taxes"),
+        "archives" | "archive" => {
+            if home.join("Archives").is_dir() {
+                home.join("Archives")
+            } else if home.join("Archive").is_dir() {
+                home.join("Archive")
+            } else {
+                dirs::document_dir()
+                    .unwrap_or_else(|| home.join("Documents"))
+                    .join("Archives")
+            }
+        }
+        other => {
+            // Check case-insensitively against existing directories in $HOME or ~/Documents first.
+            find_case_insensitive_subdir(&home, other)
+                .or_else(|| {
+                    let docs = dirs::document_dir().unwrap_or_else(|| home.join("Documents"));
+                    find_case_insensitive_subdir(&docs, other)
+                })
+                .unwrap_or_else(|| home.join(preserve_or_capitalize_folder(first)))
+        }
+    };
+
+    match rest {
+        Some(sub) if !sub.is_empty() => sanitize_join(&base, sub),
+        _ => base,
+    }
+}
+
+fn find_case_insensitive_subdir(parent: &Path, target_lower: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.eq_ignore_ascii_case(target_lower) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn preserve_or_capitalize_folder(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | '\0'))
+        .collect();
+    if clean.chars().any(|c| c.is_uppercase()) {
+        clean
+    } else {
+        capitalize_first(&clean)
+    }
+}
+
+fn sanitize_join(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." {
+            continue;
+        }
+        out.push(s);
+    }
+    out
+}
+
+fn default_safe_destination_for_kind(kind: Option<FileKind>) -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    match kind {
+        Some(FileKind::Video) => dirs::video_dir().unwrap_or_else(|| home.join("Videos")),
+        Some(FileKind::Image) => dirs::picture_dir().unwrap_or_else(|| home.join("Pictures")),
+        Some(FileKind::Audio) => dirs::audio_dir().unwrap_or_else(|| home.join("Music")),
+        _ => dirs::document_dir().unwrap_or_else(|| home.join("Documents")),
+    }
+}
+
+fn is_explicit_destructive_goal(goal_lower: &str) -> bool {
+    const DESTRUCTIVE_WORDS: &[&str] = &[
+        "trash", "delete", "remove", "discard", "purge", "erase", "cleanup",
+    ];
+    if DESTRUCTIVE_WORDS.iter().any(|w| has_word(goal_lower, w)) {
+        return true;
+    }
+    goal_lower.contains("clean up")
+        || goal_lower.contains("get rid of")
+        || goal_lower.contains("throw away")
+        || goal_lower.contains("recycle bin")
+}
+
 fn infer_actions(
+    goal_raw: &str,
     goal_lower: &str,
     inferred_kind: Option<FileKind>,
     examples: &[ExampleInspection],
 ) -> Vec<Action> {
-    if goal_lower.contains("trash")
-        || goal_lower.contains("delete")
-        || goal_lower.contains("remove")
-        || goal_lower.contains("clean up")
-        || goal_lower.contains("discard")
-    {
+    // 1. Destructive MoveToTrash is ONLY allowed when the user explicitly asks to trash/delete!
+    if is_explicit_destructive_goal(goal_lower) {
         return vec![Action::MoveToTrash];
     }
-    if goal_lower.contains("archive") || goal_lower.contains("zip") {
+
+    let stripped_lead = goal_lower
+        .trim_start_matches("please ")
+        .trim_start_matches("automatically ")
+        .trim_start_matches("always ")
+        .trim();
+    let lead_verb = stripped_lead
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+
+    // 2. Explicit Ignore / Skip
+    if matches!(lead_verb, "ignore" | "skip")
+        || goal_lower.contains("leave alone")
+        || goal_lower.contains("do not touch")
+        || goal_lower.contains("don't touch")
+    {
+        return vec![Action::Ignore];
+    }
+
+    // 3. Explicit Extract / Unarchive
+    if matches!(lead_verb, "extract" | "unzip" | "unarchive" | "unpack") {
+        return vec![Action::Unarchive {
+            remove_archive: false,
+        }];
+    }
+
+    // 4. Explicit Compress / Archive (only when the verb is archive/compress/zip and NOT "move zip files to ...")
+    let has_dest_clause = extract_destination_phrase(goal_raw, goal_lower).is_some();
+    if matches!(lead_verb, "compress")
+        || (lead_verb == "zip" && !goal_lower.contains("zip file"))
+        || (lead_verb == "archive" && !has_dest_clause)
+        || goal_lower.contains("compress into")
+        || goal_lower.contains("into a zip")
+    {
         return vec![Action::Archive {
             format: ArchiveFormat::Zip,
             remove_original: false,
         }];
     }
-    if goal_lower.contains("rename") {
+
+    // 5. Explicit Rename
+    if lead_verb == "rename" && !has_word(goal_lower, "move") {
         return vec![Action::Rename {
             pattern: "{date_modified:%Y-%m-%d}_{name}.{ext}".into(),
             collision: CollisionPolicy::Rename,
         }];
     }
-    if goal_lower.contains("pictures") || goal_lower.contains("photos") {
-        let dest = dirs::picture_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Pictures"));
+
+    let is_copy = matches!(lead_verb, "copy" | "duplicate" | "backup")
+        || goal_lower.starts_with("back up ");
+    let is_move = matches!(
+        lead_verb,
+        "move" | "put" | "send" | "transfer" | "file" | "relocate" | "place" | "archive"
+    ) || has_word(goal_lower, "move");
+
+    // 6. Explicit destination phrase ("to the movies folder", "to Pictures", "into ~/Documents/Taxes", etc.)
+    if let Some(dest_phrase) = extract_destination_phrase(goal_raw, goal_lower) {
+        let dest = resolve_standard_or_home_folder(&dest_phrase);
+        if is_copy {
+            return vec![Action::Copy {
+                destination: dest,
+                collision: CollisionPolicy::Rename,
+            }];
+        }
         return vec![Action::Move {
             destination: dest,
             collision: CollisionPolicy::Rename,
         }];
     }
-    if goal_lower.contains("videos") {
-        let dest = dirs::video_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Videos"));
-        return vec![Action::Move {
-            destination: dest,
-            collision: CollisionPolicy::Rename,
-        }];
-    }
-    if goal_lower.contains("documents") || goal_lower.contains("finance") || goal_lower.contains("tax")
+
+    // 7. Implicit destination keywords without "to" (e.g. "file tax documents", "file invoices")
+    if goal_lower.contains("tax")
+        || goal_lower.contains("finance")
+        || goal_lower.contains("invoice")
+        || goal_lower.contains("receipt")
     {
         let mut dest = dirs::document_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Documents"));
         if goal_lower.contains("tax") {
             dest = dest.join("Taxes");
-        } else if goal_lower.contains("finance")
-            || goal_lower.contains("invoice")
-            || goal_lower.contains("receipt")
-        {
+        } else if goal_lower.contains("invoice") {
+            dest = dest.join("Invoices");
+        } else if goal_lower.contains("receipt") {
+            dest = dest.join("Receipts");
+        } else {
             dest = dest.join("Finance");
         }
         return vec![Action::Move {
@@ -979,21 +1568,52 @@ fn infer_actions(
             collision: CollisionPolicy::Rename,
         }];
     }
-    if goal_lower.contains("sort") || goal_lower.contains("organize") || goal_lower.contains("group")
+
+    // 8. If the user said "move" or "copy" without a recognizable target folder, pick the safe
+    //    standard folder for that file kind — NEVER MoveToTrash!
+    if is_copy {
+        return vec![Action::Copy {
+            destination: default_safe_destination_for_kind(inferred_kind),
+            collision: CollisionPolicy::Rename,
+        }];
+    }
+    if is_move {
+        return vec![Action::Move {
+            destination: default_safe_destination_for_kind(inferred_kind),
+            collision: CollisionPolicy::Rename,
+        }];
+    }
+
+    // 9. Sort / Organize / Group
+    if has_word(goal_lower, "sort")
+        || has_word(goal_lower, "organize")
+        || has_word(goal_lower, "group")
     {
         return vec![Action::SortIntoSubfolder {
             pattern: "{date_modified:%Y-%m}".into(),
             collision: CollisionPolicy::Rename,
         }];
     }
-    // If user only dropped a 4x6 shipping label without typing a goal, Trash is the most useful default.
-    if examples
-        .iter()
-        .any(|e| e.pdf_info.as_ref().is_some_and(PdfInfo::is_shipping_label_size))
+
+    // 10. If user ONLY dropped a 4x6 shipping label without typing a non-destructive goal, Trash is expected.
+    if goal_raw.trim().is_empty()
+        && examples
+            .iter()
+            .any(|e| e.pdf_info.as_ref().is_some_and(PdfInfo::is_shipping_label_size))
     {
         return vec![Action::MoveToTrash];
     }
+
+    // 11. Safe non-destructive fallback for any other ambiguous prompt or dropped file!
     match inferred_kind {
+        Some(FileKind::Video) => vec![Action::Move {
+            destination: default_safe_destination_for_kind(Some(FileKind::Video)),
+            collision: CollisionPolicy::Rename,
+        }],
+        Some(FileKind::Audio) => vec![Action::Move {
+            destination: default_safe_destination_for_kind(Some(FileKind::Audio)),
+            collision: CollisionPolicy::Rename,
+        }],
         Some(FileKind::Image) => vec![Action::SortIntoSubfolder {
             pattern: "Images/{date_modified:%Y-%m}".into(),
             collision: CollisionPolicy::Rename,
@@ -1002,7 +1622,10 @@ fn infer_actions(
             pattern: "PDFs/{date_modified:%Y}".into(),
             collision: CollisionPolicy::Rename,
         }],
-        _ => vec![Action::MoveToTrash],
+        _ => vec![Action::Move {
+            destination: default_safe_destination_for_kind(inferred_kind),
+            collision: CollisionPolicy::Rename,
+        }],
     }
 }
 
@@ -1018,15 +1641,16 @@ fn derive_rule_title(
             Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
             None => String::new(),
         };
-        if capped.chars().count() <= 54 {
+        if capped.chars().count() <= 46 {
             return capped;
         }
-        let short: String = capped.chars().take(52).collect();
+        let short: String = capped.chars().take(44).collect();
         return format!("{}…", short.trim_end());
     }
     let verb = match actions.first() {
         Some(Action::MoveToTrash) => "Trash",
         Some(Action::Move { .. }) => "Move",
+        Some(Action::Copy { .. }) => "Copy",
         Some(Action::SortIntoSubfolder { .. }) => "Sort",
         Some(Action::Rename { .. }) => "Rename",
         Some(Action::Archive { .. }) => "Archive",
@@ -1085,6 +1709,143 @@ mod tests {
         assert!(has_pdf, "expected PDF kind condition");
         assert!(has_ai, "expected AI Smart Match condition");
         assert!(has_age, "expected default 24h age condition for 'old'");
+    }
+
+    #[test]
+    fn move_movie_files_to_movies_folder_from_downloads_moves_to_videos_never_trash() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move movie files to the movies folder from downloads",
+            &[],
+            RuleScope::AllWatched,
+        );
+        let has_video_kind = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Kind && c.value == "video")
+        });
+        assert!(has_video_kind, "expected Kind == video (not .mov extension)");
+
+        match draft.rule.actions.first() {
+            Some(Action::Move { destination, .. }) => {
+                let tail = destination
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                assert!(
+                    tail == "Videos" || tail == "Movies",
+                    "expected destination to resolve to ~/Videos or ~/Movies, got {}",
+                    destination.display()
+                );
+            }
+            other => panic!("expected Action::Move, got {other:?}"),
+        }
+
+        let src_hint =
+            infer_source_folder_from_goal("Move movie files to the movies folder from downloads");
+        assert!(matches!(src_hint, Some(SourceFolderHint::FolderPath(_))));
+    }
+
+    #[test]
+    fn move_to_custom_folder_never_falls_back_to_trash() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move 3d model files to MyPrints",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(
+            !draft.rule.has_trash_action(),
+            "non-destructive move prompt must NEVER produce MoveToTrash"
+        );
+        match draft.rule.actions.first() {
+            Some(Action::Move { destination, .. }) => {
+                assert!(destination.ends_with("MyPrints"));
+            }
+            other => panic!("expected Action::Move to MyPrints, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_zip_files_older_than_a_week_parses_word_number_and_zip_extension() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Delete zip files in downloads older than a week",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(matches!(
+            draft.rule.actions.first(),
+            Some(Action::MoveToTrash)
+        ));
+        let has_zip = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Extension && c.value == "zip")
+        });
+        let has_week = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::DateModified && c.operator == Operator::OlderThan && c.value == "1" && c.time_unit == TimeUnit::Weeks)
+        });
+        assert!(has_zip, "expected .zip extension condition");
+        assert!(has_week, "expected 'older than 1 week' condition");
+    }
+
+    #[test]
+    fn move_gif_files_to_pictures_matches_gif_extension_not_all_images() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move GIF files to Pictures",
+            &[],
+            RuleScope::AllWatched,
+        );
+        let has_gif = draft.rule.root_group.items.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Extension && c.value == "gif")
+        });
+        assert!(has_gif, "expected .gif extension condition");
+        assert!(matches!(
+            draft.rule.actions.first(),
+            Some(Action::Move { .. })
+        ));
+    }
+
+    #[test]
+    fn size_under_phrase_does_not_steal_destination_preposition() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move screenshots under 5 MB to Pictures",
+            &[],
+            RuleScope::AllWatched,
+        );
+        match draft.rule.actions.first() {
+            Some(Action::Move { destination, .. }) => {
+                assert!(
+                    destination.ends_with("Pictures"),
+                    "expected destination Pictures, got {}",
+                    destination.display()
+                );
+            }
+            other => panic!("expected Action::Move to Pictures, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn move_zip_files_to_folder_moves_instead_of_compressing() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move zip files to Archives",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(
+            matches!(draft.rule.actions.first(), Some(Action::Move { .. })),
+            "moving zip files must produce Action::Move, not Action::Archive"
+        );
+    }
+
+    #[test]
+    fn put_mp3_files_in_music_treats_in_as_destination_not_source() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Put mp3 files in Music",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(infer_source_folder_from_goal("Put mp3 files in Music").is_none());
+        match draft.rule.actions.first() {
+            Some(Action::Move { destination, .. }) => {
+                assert!(destination.ends_with("Music"));
+            }
+            other => panic!("expected Action::Move to Music, got {other:?}"),
+        }
     }
 }
 

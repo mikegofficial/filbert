@@ -37,6 +37,7 @@ pub enum InspectorTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveInlineEditor {
     None,
+    RenameTitle,
     Condition(usize),
     AddCondition,
 }
@@ -98,10 +99,11 @@ impl InspectorState {
 
     pub fn ensure_preview_fresh(&mut self, rule: &Rule, ctrl: &AppController) {
         let key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             rule.id,
             serde_json::to_string(&rule.scope).unwrap_or_default(),
             serde_json::to_string(&rule.root_group).unwrap_or_default(),
+            serde_json::to_string(&rule.actions).unwrap_or_default(),
             self.custom_sample
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string())
@@ -113,7 +115,10 @@ impl InspectorState {
 
         let mut files = Vec::new();
         for folder in ctrl.config.folders_for_rule(rule) {
-            files.extend(list_sorted_files(&folder.path));
+            files.extend(list_sorted_files(
+                &folder.path,
+                &ctrl.config.settings.ignore_patterns,
+            ));
         }
 
         let selection_changed = self.preview_cache_key != key;
@@ -262,6 +267,21 @@ pub fn short_action_phrase(action: &Action) -> String {
     }
 }
 
+/// Crystal-clear full action summary including abbreviated destination path (`Move to ~/Videos` vs `Move to Trash`).
+pub fn detailed_action_phrase(action: &Action) -> String {
+    match action {
+        Action::MoveToTrash => "Move to Trash".into(),
+        Action::Move { destination, .. } => format!("Move to {}", abbreviate_path(destination)),
+        Action::Copy { destination, .. } => format!("Copy to {}", abbreviate_path(destination)),
+        Action::SortIntoSubfolder { pattern, .. } => format!("Sort into {pattern}"),
+        Action::Rename { pattern, .. } => format!("Rename ({})", truncate(pattern, 24)),
+        Action::Archive { .. } => "Archive (.zip)".into(),
+        Action::Unarchive { .. } => "Extract archive".into(),
+        Action::Ignore => "Ignore / Skip".into(),
+        other => other.summary(),
+    }
+}
+
 fn short_condition_phrase(c: &Condition) -> String {
     match c.target {
         ConditionTarget::Kind => pluralize_kind_key(&c.value),
@@ -393,48 +413,105 @@ pub fn render_inspector_panel(
 
     ui.add_space(10.0);
 
-    // Editable Automation Header (icon square + inline title + status line)
+    // Editable Automation Header (icon square + click-to-rename title + status & action line)
+    let is_trash = rule.has_trash_action();
     ui.horizontal(|ui| {
         let (icon_box, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-        ui.painter().rect_filled(
-            icon_box,
-            CornerRadius::same(9),
-            if is_draft { p.accent_soft } else { p.surface },
-        );
+        let (box_bg, icon_fg) = if is_trash {
+            (p.danger_soft, p.danger)
+        } else if is_draft {
+            (p.accent_soft, p.accent)
+        } else {
+            (p.surface, p.text_primary)
+        };
+        ui.painter()
+            .rect_filled(icon_box, CornerRadius::same(9), box_bg);
         draw_icon(
             ui.painter(),
             Rect::from_center_size(icon_box.center(), Vec2::splat(16.0)),
             rule_icon(rule),
-            if is_draft { p.accent } else { p.text_primary },
+            icon_fg,
         );
         ui.add_space(4.0);
         let name_w = (panel_inner_w - 48.0).max(160.0);
         ui.vertical(|ui| {
             ui.set_max_width(name_w);
             ui.spacing_mut().item_spacing.y = 2.0;
-            let name_edit = egui::TextEdit::singleline(&mut rule.name)
-                .font(font_semibold(14.5))
-                .frame(egui::Frame::NONE)
-                .desired_width(name_w)
-                .hint_text("Name this automation…");
-            if ui.add(name_edit).changed() {
-                outcome = InspectorOutcome::ModifiedRule;
-            }
-            let status_txt = if is_draft {
-                "Draft — review and enable below".to_string()
-            } else if rule.enabled {
-                format!("Active  ·  {}", rule.scope_label(folders))
+
+            if state.inline_editor == ActiveInlineEditor::RenameTitle {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut rule.name)
+                        .font(font_semibold(14.0))
+                        .desired_width(name_w)
+                        .hint_text("Name this automation…"),
+                );
+                if resp.changed() {
+                    outcome = InspectorOutcome::ModifiedRule;
+                }
+                if resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if rule.name.trim().is_empty() {
+                        rule.name = "Untitled Automation".into();
+                        outcome = InspectorOutcome::ModifiedRule;
+                    }
+                    state.inline_editor = ActiveInlineEditor::None;
+                } else {
+                    resp.request_focus();
+                }
             } else {
-                format!("Paused  ·  {}", rule.scope_label(folders))
+                let display_name = if rule.name.trim().is_empty() {
+                    "Untitled Automation"
+                } else {
+                    rule.name.as_str()
+                };
+                let title_resp = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(display_name)
+                                .font(font_semibold(14.5))
+                                .color(p.text_primary),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::Text)
+                    .on_hover_text(format!("{display_name}\nClick to rename"));
+                if title_resp.clicked() {
+                    state.inline_editor = ActiveInlineEditor::RenameTitle;
+                }
+            }
+
+            let action_lbl = primary_action(rule)
+                .map(detailed_action_phrase)
+                .unwrap_or_else(|| "No action".into());
+            let state_prefix = if is_draft {
+                "Draft".to_string()
+            } else if rule.enabled {
+                "Active".to_string()
+            } else {
+                "Paused".to_string()
             };
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(status_txt)
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{state_prefix}  ·  {}  · ",
+                            rule.scope_label(folders)
+                        ))
                         .font(font_regular(11.5))
                         .color(if is_draft { p.accent } else { p.text_muted }),
-                )
-                .truncate(),
-            );
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(action_lbl)
+                            .font(font_medium(11.5))
+                            .color(if is_trash { p.danger } else { p.text_secondary }),
+                    )
+                    .truncate(),
+                );
+            });
         });
     });
 
@@ -2108,7 +2185,8 @@ fn render_condition_group_advanced(
     changed
 }
 
-fn list_sorted_files(dir: &std::path::Path) -> Vec<PathBuf> {
+fn list_sorted_files(dir: &std::path::Path, global_ignores: &[String]) -> Vec<PathBuf> {
+    let patterns = filbert_core::engine::effective_ignore_patterns(dir, global_ignores);
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()
         .into_iter()
@@ -2116,10 +2194,12 @@ fn list_sorted_files(dir: &std::path::Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| !n.starts_with('.'))
-                .unwrap_or(false)
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| !n.starts_with('.'))
+                    .unwrap_or(false)
+                && !filbert_core::engine::is_ignored_in_folder(p, dir, &patterns)
         })
         .collect();
     files.sort();

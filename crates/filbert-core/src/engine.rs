@@ -1,8 +1,8 @@
 use crate::actions::{execute_actions, ActionExecContext};
 use crate::ai_privacy::redact_filename;
 use crate::config::{
-    AiProviderKind, AiSettings, Condition, ConditionGroup, ConditionNode, ConditionTarget, Config,
-    FolderWatch, MatchMode, Operator, Rule,
+    Action, AiProviderKind, AiSettings, Condition, ConditionGroup, ConditionNode, ConditionTarget,
+    Config, FolderWatch, MatchMode, Operator, Rule,
 };
 use crate::fingerprint::{
     ai_cache_key, extract_origin_domain, scrub_document_text, SmartMatchRequest,
@@ -1236,7 +1236,8 @@ pub fn run_folder(
     run_folder_settled(folder, config, state, trash, false)
 }
 
-/// Execute a single top-level automation across every folder in its scope immediately.
+/// Execute a single top-level automation across every folder in its scope immediately,
+/// while preserving any higher-priority enabled `Ignore` guard rules (e.g. incomplete downloads).
 pub fn run_single_rule(
     rule: &Rule,
     config: &Config,
@@ -1244,9 +1245,23 @@ pub fn run_single_rule(
     trash: &TrashPaths,
 ) -> Vec<FolderRunReport> {
     let mut single_cfg = config.clone();
+    let mut isolated_rules = Vec::new();
+    for existing in &config.automations {
+        if existing.id == rule.id {
+            break;
+        }
+        let is_ignore_guard = existing.enabled
+            && !existing.actions.is_empty()
+            && existing.actions.iter().all(|a| matches!(a, Action::Ignore));
+        if is_ignore_guard {
+            isolated_rules.push(existing.clone());
+        }
+    }
     let mut active_rule = rule.clone();
     active_rule.enabled = true;
-    single_cfg.automations = vec![active_rule];
+    isolated_rules.push(active_rule);
+    single_cfg.automations = isolated_rules;
+
     let mut reports = Vec::new();
     for folder in config.folders_for_rule(rule) {
         if folder.path.is_dir() {
@@ -2149,5 +2164,71 @@ Page size:      288 x 432 pts
             root,
             &patterns
         ));
+    }
+
+    #[test]
+    fn run_single_rule_respects_higher_priority_ignore_guards() {
+        use crate::config::RuleScope;
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("Downloads");
+        let dest = tmp.path().join("Videos");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("keep_me.mp4"), b"protected").unwrap();
+        fs::write(src.join("move_me.mp4"), b"regular").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.settings.ignore_patterns.clear();
+        let fw = FolderWatch::new(src.clone());
+        let fid = fw.id.clone();
+        cfg.folders = vec![fw];
+
+        let mut guard_rule = Rule::new("Keep Protected Videos");
+        guard_rule.enabled = true;
+        guard_rule.scope = RuleScope::Folders {
+            folder_ids: vec![fid.clone()],
+        };
+        guard_rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Name,
+                Operator::StartsWith,
+                "keep_",
+            ))],
+        );
+        guard_rule.actions = vec![Action::Ignore];
+
+        let mut move_rule = Rule::new("Move Videos");
+        move_rule.enabled = false; // Even when paused and triggered via Run Now!
+        move_rule.scope = RuleScope::Folders {
+            folder_ids: vec![fid],
+        };
+        move_rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Kind,
+                Operator::Is,
+                "video",
+            ))],
+        );
+        move_rule.actions = vec![Action::Move {
+            destination: dest.clone(),
+            collision: CollisionPolicy::Rename,
+        }];
+
+        cfg.automations = vec![guard_rule, move_rule.clone()];
+
+        let mut state = AppState::default();
+        let trash = TrashPaths::from_root(tmp.path().join("Trash"));
+        let reports = run_single_rule(&move_rule, &cfg, &mut state, &trash);
+
+        assert_eq!(reports.len(), 1);
+        assert!(
+            src.join("keep_me.mp4").exists(),
+            "higher-priority Ignore guard rule must protect keep_me.mp4 during Run Now"
+        );
+        assert!(
+            dest.join("move_me.mp4").exists(),
+            "unprotected video should be moved to Videos"
+        );
     }
 }

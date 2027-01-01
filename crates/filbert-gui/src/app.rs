@@ -14,8 +14,8 @@
 use crate::ai_client::{build_request_payload, send_request_payload, AiPromptKind};
 use crate::icons::{draw_filbert_logo, draw_icon, icon_widget, Icon};
 use crate::inspector::{
-    render_inspector_panel, rule_icon, rule_one_line_summary, DraftAutomation, InspectorOutcome,
-    InspectorState, InspectorTab,
+    detailed_action_phrase, primary_action, render_inspector_panel, rule_icon,
+    rule_one_line_summary, DraftAutomation, InspectorOutcome, InspectorState, InspectorTab,
 };
 use crate::secrets::load_api_key;
 use crate::state::AppController;
@@ -28,8 +28,8 @@ use crate::views::{
     PrefsUiState,
 };
 use crate::widgets::{
-    icon_button, pill_button, primary_button, quiet_badge, rail_folder_row, rail_nav_row,
-    section_heading, slim_toggle, subtle_button, window_control_button,
+    icon_button, icon_subtle_button, pill_button, primary_button, quiet_badge, rail_folder_row,
+    rail_nav_row, section_heading, slim_toggle, subtle_button, window_control_button,
 };
 use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use filbert_core::ai_privacy::{generic_folder_label, parse_and_sanitize_rules, SanitizedProposal};
@@ -37,7 +37,8 @@ use filbert_core::appsweep::AppSweepScanResult;
 use filbert_core::config::{builtin_templates, Action, Rule, RuleScope};
 use filbert_core::engine::EvaluationResult;
 use filbert_core::fingerprint::{
-    inspect_example_file, synthesize_draft_from_goal_and_examples, ExampleInspection,
+    infer_source_folder_from_goal, inspect_example_file, synthesize_draft_from_goal_and_examples,
+    ExampleInspection, SourceFolderHint,
 };
 use filbert_core::ipc::DaemonStatus;
 use filbert_core::metadata::format_bytes;
@@ -275,11 +276,39 @@ impl FilbertApp {
         if trimmed.is_empty() {
             return;
         }
-        let scope = match &self.folder_filter {
-            Some(fid) => RuleScope::Folders {
-                folder_ids: vec![fid.clone()],
+        let scope = match infer_source_folder_from_goal(trimmed) {
+            Some(SourceFolderHint::AllWatched) => RuleScope::AllWatched,
+            Some(SourceFolderHint::FolderPath(src_dir)) => {
+                if let Some(existing) = self.ctrl.config.folders.iter().find(|f| {
+                    f.path == src_dir
+                        || (src_dir
+                            .file_name()
+                            .is_some_and(|n| f.name.eq_ignore_ascii_case(&n.to_string_lossy())))
+                }) {
+                    RuleScope::Folders {
+                        folder_ids: vec![existing.id.clone()],
+                    }
+                } else if src_dir.is_dir() {
+                    let fid = self.ctrl.config.ensure_folder_watched(src_dir);
+                    self.ctrl.save_config();
+                    RuleScope::Folders {
+                        folder_ids: vec![fid],
+                    }
+                } else {
+                    match &self.folder_filter {
+                        Some(fid) => RuleScope::Folders {
+                            folder_ids: vec![fid.clone()],
+                        },
+                        None => self.ctrl.config.default_scope(),
+                    }
+                }
+            }
+            None => match &self.folder_filter {
+                Some(fid) => RuleScope::Folders {
+                    folder_ids: vec![fid.clone()],
+                },
+                None => self.ctrl.config.default_scope(),
             },
-            None => self.ctrl.config.default_scope(),
         };
         let existing_examples = self
             .active_draft
@@ -427,8 +456,20 @@ impl FilbertApp {
         if let Some(ref rx) = self.status_rx {
             match rx.try_recv() {
                 Ok(st) => {
+                    let prev_actions = self
+                        .daemon_status
+                        .as_ref()
+                        .map(|s| s.total_actions_session);
+                    let next_actions = st.as_ref().map(|s| s.total_actions_session);
                     self.daemon_status = st;
                     self.status_rx = None;
+                    // If the background daemon executed actions since our last poll, sync
+                    // activity and per-rule handled counters so the UI stays live!
+                    if next_actions.is_some() && next_actions != prev_actions {
+                        self.ctrl.reload_state();
+                        self.cached_activity = self.ctrl.get_activity(200);
+                        self.inspector.invalidate_preview();
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(120));
@@ -583,6 +624,8 @@ impl FilbertApp {
         } else if escape {
             if self.ai_modal.open {
                 self.ai_modal.open = false;
+            } else if self.confirm_mode {
+                self.confirm_mode = false;
             } else if self.nav == NavPage::Preferences {
                 self.nav = NavPage::Automations;
             }
@@ -866,9 +909,9 @@ impl FilbertApp {
 
         ui.add_space(18.0);
 
-        // Quiet FOLDERS section
+        // Quiet WATCHED FOLDERS section (clarifies source watch folders vs move destinations)
         ui.horizontal(|ui| {
-            section_heading(ui, "FOLDERS", &p);
+            section_heading(ui, "WATCHED FOLDERS", &p);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, Icon::Plus, 22.0, 12.5, "Watch another folder (Ctrl+O)", &p)
                     .clicked()
@@ -1237,9 +1280,16 @@ impl FilbertApp {
         let uses_ai = draft_snap.rule.uses_ai_smart_match();
         let ai_disabled = !self.ctrl.config.ai.enabled;
 
+        let is_trash = draft_snap.rule.has_trash_action();
+        let action_detail = primary_action(&draft_snap.rule)
+            .map(detailed_action_phrase)
+            .unwrap_or_else(|| "No action".into());
+        let scope_detail = draft_snap.rule.scope_label(&folders_snap);
+
         let mut action_back = false;
         let mut action_turn_on = false;
         let mut action_customize = false;
+        let mut action_refine_ai = false;
         let mut action_open_ai = false;
 
         egui::ScrollArea::vertical()
@@ -1262,6 +1312,9 @@ impl FilbertApp {
                             // Top badge + Back link
                             ui.horizontal(|ui| {
                                 quiet_badge(ui, "Review before turning on", p.accent, p.accent_soft);
+                                if is_trash {
+                                    quiet_badge(ui, "Moves to Trash", p.danger, p.danger_soft);
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -1297,6 +1350,41 @@ impl FilbertApp {
                                     .color(p.text_secondary),
                             );
 
+                            ui.add_space(12.0);
+
+                            // Explicit Action & Folder Verification Banner (makes destination / Trash impossible to miss)
+                            let (banner_bg, banner_fg, banner_icon) = if is_trash {
+                                (p.danger_soft, p.danger, Icon::Trash)
+                            } else {
+                                (p.surface_hover, p.accent, Icon::Folder)
+                            };
+                            egui::Frame::new()
+                                .fill(banner_bg)
+                                .corner_radius(CornerRadius::same(11))
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        icon_widget(ui, banner_icon, 14.0, banner_fg);
+                                        ui.label(
+                                            egui::RichText::new(&action_detail)
+                                                .font(font_semibold(12.8))
+                                                .color(if is_trash {
+                                                    p.danger
+                                                } else {
+                                                    p.text_primary
+                                                }),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "  ·  Watching {scope_detail}"
+                                            ))
+                                            .font(font_regular(12.2))
+                                            .color(p.text_secondary),
+                                        );
+                                    });
+                                });
+
                             if !draft_snap.clues.is_empty() {
                                 ui.add_space(12.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -1312,7 +1400,7 @@ impl FilbertApp {
                                 });
                             }
 
-                            ui.add_space(16.0);
+                            ui.add_space(14.0);
 
                             // Live Impact Preview card
                             egui::Frame::new()
@@ -1334,7 +1422,11 @@ impl FilbertApp {
                                                     if count == 1 { "" } else { "s" }
                                                 );
                                                 let (fg, bg) = if count > 0 {
-                                                    (p.ok, p.ok_soft)
+                                                    if is_trash {
+                                                        (p.danger, p.danger_soft)
+                                                    } else {
+                                                        (p.ok, p.ok_soft)
+                                                    }
                                                 } else {
                                                     (p.text_secondary, p.surface_active)
                                                 };
@@ -1444,14 +1536,31 @@ impl FilbertApp {
 
                             ui.add_space(18.0);
 
-                            // One clear primary CTA + Customize
+                            // One clear primary CTA + Customize + optional Refine with AI
                             ui.horizontal(|ui| {
-                                if primary_button(ui, "Turn on rule", &p).clicked() {
+                                let cta_lbl = if is_trash {
+                                    "Turn on Trash rule"
+                                } else {
+                                    "Turn on rule"
+                                };
+                                if primary_button(ui, cta_lbl, &p).clicked() {
                                     action_turn_on = true;
                                 }
                                 ui.add_space(8.0);
                                 if subtle_button(ui, "Customize", &p).clicked() {
                                     action_customize = true;
+                                }
+                                if !ai_disabled && !draft_snap.goal_text.trim().is_empty() {
+                                    let lbl = if self.inspector.ai_refine_busy {
+                                        "Refining…"
+                                    } else {
+                                        "Refine with AI"
+                                    };
+                                    if icon_subtle_button(ui, Icon::Sparkles, lbl, &p).clicked()
+                                        && !self.inspector.ai_refine_busy
+                                    {
+                                        action_refine_ai = true;
+                                    }
                                 }
                             });
                         });
@@ -1485,6 +1594,8 @@ impl FilbertApp {
         } else if action_customize {
             self.confirm_mode = false;
             self.inspector.tab = InspectorTab::Inspector;
+        } else if action_refine_ai {
+            self.spawn_refine_draft_with_ai();
         } else if action_open_ai {
             self.nav = NavPage::Preferences;
         }
@@ -1625,6 +1736,7 @@ impl FilbertApp {
                             );
                         });
                 }
+                ui.add_space(12.0);
             });
 
         // Apply deferred mutations cleanly

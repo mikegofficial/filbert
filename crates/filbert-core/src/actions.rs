@@ -523,16 +523,22 @@ pub fn execute_actions(
 
 pub fn expand_path_template(path: &Path, ctx: &TemplateContext<'_>) -> PathBuf {
     let raw = path.to_string_lossy();
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
         dirs::home_dir()
             .unwrap_or_default()
             .join(expand_template_safe_path(rest, ctx))
-    } else if raw == "~" {
+    } else if trimmed == "~" {
         dirs::home_dir().unwrap_or_default()
+    } else if trimmed.starts_with('/') {
+        PathBuf::from(expand_template_safe_path(trimmed, ctx))
     } else {
-        PathBuf::from(expand_template_safe_path(&raw, ctx))
-    };
-    expanded
+        // Bare relative paths typed into Move/Copy (e.g. "Movies" or "Documents/Receipts")
+        // anchor under $HOME rather than the daemon's working directory.
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(expand_template_safe_path(trimmed, ctx))
+    }
 }
 
 /// Find the deepest existing ancestor of `path` and canonicalize it.
@@ -587,15 +593,25 @@ pub fn verify_dest_within_static_base(template_dest: &Path, expanded: &Path) -> 
     }
 
     let raw = template_dest.to_string_lossy();
+    let trimmed = raw.trim();
     let home = dirs::home_dir();
 
-    // If the destination is under `~/` or `$HOME/`, anchor the containment boundary at the
-    // first directory under `$HOME` (e.g. `~/Documents`) so an intermediate symlink such as
-    // `~/Documents/link -> ~/.ssh` is caught even when the rule stores an absolute path.
-    let static_prefix = if let Some(rest) = raw.strip_prefix("~/") {
+    // If the destination is under `~/`, `$HOME/`, or a relative home subpath, anchor the containment
+    // boundary at the first directory under `$HOME` (e.g. `~/Documents`) so an intermediate symlink
+    // such as `~/Documents/link -> ~/.ssh` is caught even when the rule stores an absolute path.
+    let static_prefix = if let Some(rest) = trimmed.strip_prefix("~/") {
         let static_part = rest.split('{').next().unwrap_or("");
-        let base_root = home.clone().unwrap_or_default();
-        let mut prefix = base_root;
+        let mut prefix = home.unwrap_or_default();
+        for comp in Path::new(static_part).components() {
+            if let std::path::Component::Normal(s) = comp {
+                prefix.push(s);
+                break;
+            }
+        }
+        prefix
+    } else if !trimmed.starts_with('/') && trimmed != "~" {
+        let static_part = trimmed.split('{').next().unwrap_or("");
+        let mut prefix = home.unwrap_or_default();
         for comp in Path::new(static_part).components() {
             if let std::path::Component::Normal(s) = comp {
                 prefix.push(s);
@@ -604,7 +620,7 @@ pub fn verify_dest_within_static_base(template_dest: &Path, expanded: &Path) -> 
         }
         prefix
     } else if let Some(ref h) = home {
-        let static_part = raw.split('{').next().unwrap_or("");
+        let static_part = trimmed.split('{').next().unwrap_or("");
         let static_path = Path::new(static_part);
         if let Ok(rel) = static_path.strip_prefix(h) {
             let mut prefix = h.clone();
@@ -617,15 +633,15 @@ pub fn verify_dest_within_static_base(template_dest: &Path, expanded: &Path) -> 
             prefix
         } else {
             let mut p = PathBuf::from(static_part);
-            if raw.contains('{') && !static_part.ends_with('/') {
+            if trimmed.contains('{') && !static_part.ends_with('/') {
                 p.pop();
             }
             p
         }
     } else {
-        let static_part = raw.split('{').next().unwrap_or("");
+        let static_part = trimmed.split('{').next().unwrap_or("");
         let mut p = PathBuf::from(static_part);
-        if raw.contains('{') && !static_part.ends_with('/') {
+        if trimmed.contains('{') && !static_part.ends_with('/') {
             p.pop();
         }
         p
