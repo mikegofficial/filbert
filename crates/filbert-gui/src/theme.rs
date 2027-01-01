@@ -7,7 +7,7 @@
 //! - Bundled Inter static weights (Regular, Medium, SemiBold, Bold)
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Visuals};
-use filbert_core::config::ThemePreference;
+use filbert_core::config::{AccentColor, ThemePreference};
 
 pub const FONT_MEDIUM: &str = "InterMedium";
 pub const FONT_SEMIBOLD: &str = "InterSemiBold";
@@ -44,84 +44,274 @@ pub struct Palette {
     pub toggle_off: Color32,
 }
 
+/// Primary swatch color used for theme picker dots in Preferences / header.
+pub fn accent_swatch(accent: AccentColor, is_dark: bool) -> Color32 {
+    match (accent, is_dark) {
+        (AccentColor::Purple, true) => Color32::from_rgb(195, 178, 255),   // #c3b2ff
+        (AccentColor::Purple, false) => Color32::from_rgb(91, 65, 196),    // #5b41c4
+        (AccentColor::Blue, true) => Color32::from_rgb(107, 164, 255),     // #6ba4ff
+        (AccentColor::Blue, false) => Color32::from_rgb(30, 99, 214),      // #1e63d6
+        (AccentColor::Emerald, true) => Color32::from_rgb(88, 220, 160),   // #58dca0
+        (AccentColor::Emerald, false) => Color32::from_rgb(13, 124, 82),   // #0d7c52
+        (AccentColor::Amber, true) => Color32::from_rgb(246, 189, 89),     // #f6bd59
+        (AccentColor::Amber, false) => Color32::from_rgb(161, 92, 0),      // #a15c00
+    }
+}
+
 impl Palette {
-    pub fn dark() -> Self {
-        Self {
-            is_dark: true,
-            rail_bg: Color32::from_rgb(13, 14, 17),       // #0d0e11
-            canvas_bg: Color32::from_rgb(19, 21, 25),     // #131519
-            inspector_bg: Color32::from_rgb(16, 18, 22),  // #101216
-            bottom_bar_bg: Color32::from_rgb(10, 11, 14), // #0a0b0e
-            surface: Color32::from_rgb(27, 30, 37),       // #1b1e25
-            surface_hover: Color32::from_rgb(34, 38, 47), // #22262f
-            surface_active: Color32::from_rgb(39, 44, 55),// #272c37
-            input_bg: Color32::from_rgb(24, 27, 34),      // #181b22
-            border_subtle: Color32::from_rgb(33, 37, 46),
-            border_strong: Color32::from_rgb(52, 58, 71),
-            text_primary: Color32::from_rgb(245, 247, 250),   // #f5f7fa
-            text_secondary: Color32::from_rgb(152, 161, 178), // #98a1b2
-            text_muted: Color32::from_rgb(102, 112, 128),     // #667080
-            // Option A Studio Blue!
-            accent: Color32::from_rgb(46, 124, 246),          // #2e7cf6
-            accent_hover: Color32::from_rgb(72, 143, 255),    // #488fff
-            accent_soft: Color32::from_rgba_unmultiplied(46, 124, 246, 38),
-            accent_fg: Color32::WHITE,
-            // Spotifast high-contrast active pill
-            pill_active_bg: Color32::from_rgb(245, 247, 250),
-            pill_active_fg: Color32::from_rgb(13, 14, 17),
-            // Semantic accents (used sparingly: live dot, match badge, warnings)
-            ok: Color32::from_rgb(52, 211, 153),
-            ok_soft: Color32::from_rgba_unmultiplied(52, 211, 153, 32),
-            warn: Color32::from_rgb(251, 191, 36),
-            warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
-            danger: Color32::from_rgb(244, 63, 94),
-            danger_soft: Color32::from_rgba_unmultiplied(244, 63, 94, 34),
-            toggle_off: Color32::from_rgb(48, 53, 64),
+    pub fn dark(accent_seed: AccentColor) -> Self {
+        match accent_seed {
+            AccentColor::Purple => Self {
+                is_dark: true,
+                // Iris Violet M3 tonal hierarchy
+                rail_bg: Color32::from_rgb(21, 19, 30),         // #15131e surfaceLow
+                canvas_bg: Color32::from_rgb(14, 12, 20),       // #0e0c14 surfaceLowest
+                inspector_bg: Color32::from_rgb(21, 19, 30),    // #15131e surfaceLow
+                bottom_bar_bg: Color32::from_rgb(18, 16, 26),
+                surface: Color32::from_rgb(25, 22, 36),         // #191624 surface
+                surface_hover: Color32::from_rgb(34, 31, 48),   // #221f30 surfaceHigh
+                surface_active: Color32::from_rgb(45, 40, 61),  // #2d283d surfaceHighest
+                input_bg: Color32::from_rgb(34, 31, 48),
+                border_subtle: Color32::from_rgb(48, 42, 66),   // #302a42 outlineVariant
+                border_strong: Color32::from_rgb(81, 74, 102),  // #514a66 outline
+                text_primary: Color32::from_rgb(235, 231, 245), // #ebe7f5 onSurface
+                text_secondary: Color32::from_rgb(163, 157, 181), // #a39db5 onSurfaceVariant
+                text_muted: Color32::from_rgb(122, 115, 142),
+                accent: Color32::from_rgb(195, 178, 255),       // #c3b2ff
+                accent_hover: Color32::from_rgb(211, 198, 255),
+                accent_soft: Color32::from_rgb(65, 42, 138),    // #412a8a primaryContainer
+                accent_fg: Color32::from_rgb(42, 18, 110),      // #2a126e onPrimary
+                pill_active_bg: Color32::from_rgb(65, 42, 138),
+                pill_active_fg: Color32::from_rgb(233, 226, 255),
+                ok: Color32::from_rgb(89, 217, 153),
+                ok_soft: Color32::from_rgb(20, 55, 40),
+                warn: Color32::from_rgb(251, 191, 36),
+                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_soft: Color32::from_rgb(74, 28, 30),
+                toggle_off: Color32::from_rgb(56, 50, 74),
+            },
+            AccentColor::Blue => Self {
+                is_dark: true,
+                rail_bg: Color32::from_rgb(19, 23, 31),
+                canvas_bg: Color32::from_rgb(12, 15, 20),
+                inspector_bg: Color32::from_rgb(19, 23, 31),
+                bottom_bar_bg: Color32::from_rgb(15, 19, 26),
+                surface: Color32::from_rgb(23, 28, 38),
+                surface_hover: Color32::from_rgb(30, 36, 48),
+                surface_active: Color32::from_rgb(40, 48, 64),
+                input_bg: Color32::from_rgb(30, 36, 48),
+                border_subtle: Color32::from_rgb(42, 51, 66),
+                border_strong: Color32::from_rgb(73, 83, 103),
+                text_primary: Color32::from_rgb(230, 235, 244),
+                text_secondary: Color32::from_rgb(153, 164, 184),
+                text_muted: Color32::from_rgb(108, 119, 138),
+                accent: Color32::from_rgb(107, 164, 255),
+                accent_hover: Color32::from_rgb(134, 182, 255),
+                accent_soft: Color32::from_rgb(26, 60, 116),
+                accent_fg: Color32::from_rgb(6, 33, 76),
+                pill_active_bg: Color32::from_rgb(26, 60, 116),
+                pill_active_fg: Color32::from_rgb(214, 229, 255),
+                ok: Color32::from_rgb(89, 217, 153),
+                ok_soft: Color32::from_rgb(20, 55, 40),
+                warn: Color32::from_rgb(251, 191, 36),
+                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_soft: Color32::from_rgb(74, 28, 30),
+                toggle_off: Color32::from_rgb(52, 60, 76),
+            },
+            AccentColor::Emerald => Self {
+                is_dark: true,
+                rail_bg: Color32::from_rgb(17, 24, 21),
+                canvas_bg: Color32::from_rgb(11, 16, 14),
+                inspector_bg: Color32::from_rgb(17, 24, 21),
+                bottom_bar_bg: Color32::from_rgb(14, 20, 17),
+                surface: Color32::from_rgb(21, 29, 25),
+                surface_hover: Color32::from_rgb(28, 38, 33),
+                surface_active: Color32::from_rgb(38, 50, 44),
+                input_bg: Color32::from_rgb(28, 38, 33),
+                border_subtle: Color32::from_rgb(40, 54, 47),
+                border_strong: Color32::from_rgb(70, 88, 79),
+                text_primary: Color32::from_rgb(227, 237, 231),
+                text_secondary: Color32::from_rgb(149, 168, 158),
+                text_muted: Color32::from_rgb(108, 126, 117),
+                accent: Color32::from_rgb(88, 220, 160),
+                accent_hover: Color32::from_rgb(116, 232, 178),
+                accent_soft: Color32::from_rgb(15, 78, 53),
+                accent_fg: Color32::from_rgb(0, 56, 34),
+                pill_active_bg: Color32::from_rgb(15, 78, 53),
+                pill_active_fg: Color32::from_rgb(183, 247, 216),
+                ok: Color32::from_rgb(88, 220, 160),
+                ok_soft: Color32::from_rgb(18, 59, 42),
+                warn: Color32::from_rgb(251, 191, 36),
+                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_soft: Color32::from_rgb(74, 28, 30),
+                toggle_off: Color32::from_rgb(48, 62, 55),
+            },
+            AccentColor::Amber => Self {
+                is_dark: true,
+                rail_bg: Color32::from_rgb(25, 21, 16),
+                canvas_bg: Color32::from_rgb(17, 14, 10),
+                inspector_bg: Color32::from_rgb(25, 21, 16),
+                bottom_bar_bg: Color32::from_rgb(21, 17, 13),
+                surface: Color32::from_rgb(31, 26, 20),
+                surface_hover: Color32::from_rgb(40, 34, 27),
+                surface_active: Color32::from_rgb(51, 44, 35),
+                input_bg: Color32::from_rgb(40, 34, 27),
+                border_subtle: Color32::from_rgb(54, 46, 36),
+                border_strong: Color32::from_rgb(92, 80, 66),
+                text_primary: Color32::from_rgb(240, 233, 223),
+                text_secondary: Color32::from_rgb(176, 163, 146),
+                text_muted: Color32::from_rgb(128, 116, 100),
+                accent: Color32::from_rgb(246, 189, 89),
+                accent_hover: Color32::from_rgb(252, 205, 118),
+                accent_soft: Color32::from_rgb(94, 62, 0),
+                accent_fg: Color32::from_rgb(66, 42, 0),
+                pill_active_bg: Color32::from_rgb(94, 62, 0),
+                pill_active_fg: Color32::from_rgb(255, 223, 168),
+                ok: Color32::from_rgb(107, 214, 155),
+                ok_soft: Color32::from_rgb(24, 56, 37),
+                warn: Color32::from_rgb(251, 191, 36),
+                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_soft: Color32::from_rgb(74, 28, 30),
+                toggle_off: Color32::from_rgb(64, 55, 45),
+            },
         }
     }
 
-    pub fn light() -> Self {
-        Self {
-            is_dark: false,
-            rail_bg: Color32::from_rgb(242, 243, 246),      // #f2f3f6
-            canvas_bg: Color32::from_rgb(250, 250, 252),    // #fafafc
-            inspector_bg: Color32::from_rgb(245, 246, 249), // #f5f6f9
-            bottom_bar_bg: Color32::from_rgb(238, 240, 245),// #eef0f5
-            surface: Color32::from_rgb(255, 255, 255),
-            surface_hover: Color32::from_rgb(240, 242, 246),
-            surface_active: Color32::from_rgb(234, 238, 246),
-            input_bg: Color32::from_rgb(238, 240, 245),
-            border_subtle: Color32::from_rgb(228, 231, 238),
-            border_strong: Color32::from_rgb(203, 209, 222),
-            text_primary: Color32::from_rgb(15, 17, 21),
-            text_secondary: Color32::from_rgb(75, 85, 99),
-            text_muted: Color32::from_rgb(118, 127, 142),
-            accent: Color32::from_rgb(37, 99, 235),         // #2563eb
-            accent_hover: Color32::from_rgb(29, 78, 216),
-            accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 26),
-            accent_fg: Color32::WHITE,
-            pill_active_bg: Color32::from_rgb(15, 17, 21),
-            pill_active_fg: Color32::WHITE,
-            ok: Color32::from_rgb(5, 150, 105),
-            ok_soft: Color32::from_rgba_unmultiplied(5, 150, 105, 26),
-            warn: Color32::from_rgb(180, 83, 9),
-            warn_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-            danger: Color32::from_rgb(220, 38, 38),
-            danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
-            toggle_off: Color32::from_rgb(203, 213, 225),
+    pub fn light(accent_seed: AccentColor) -> Self {
+        match accent_seed {
+            AccentColor::Purple => Self {
+                is_dark: false,
+                rail_bg: Color32::from_rgb(240, 237, 246),      // #f0edf6
+                canvas_bg: Color32::from_rgb(247, 245, 251),    // #f7f5fb
+                inspector_bg: Color32::from_rgb(240, 237, 246),
+                bottom_bar_bg: Color32::from_rgb(233, 228, 242),
+                surface: Color32::WHITE,
+                surface_hover: Color32::from_rgb(233, 228, 242),
+                surface_active: Color32::from_rgb(223, 216, 236),
+                input_bg: Color32::from_rgb(233, 228, 242),
+                border_subtle: Color32::from_rgb(212, 205, 227),
+                border_strong: Color32::from_rgb(126, 118, 148),
+                text_primary: Color32::from_rgb(23, 20, 33),
+                text_secondary: Color32::from_rgb(88, 81, 107),
+                text_muted: Color32::from_rgb(122, 115, 140),
+                accent: Color32::from_rgb(91, 65, 196),         // #5b41c4
+                accent_hover: Color32::from_rgb(74, 50, 168),
+                accent_soft: Color32::from_rgb(232, 225, 255),  // #e8e1ff
+                accent_fg: Color32::WHITE,
+                pill_active_bg: Color32::from_rgb(232, 225, 255),
+                pill_active_fg: Color32::from_rgb(33, 14, 105),
+                ok: Color32::from_rgb(15, 138, 85),
+                ok_soft: Color32::from_rgb(211, 245, 228),
+                warn: Color32::from_rgb(180, 83, 9),
+                warn_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
+                toggle_off: Color32::from_rgb(198, 191, 214),
+            },
+            AccentColor::Blue => Self {
+                is_dark: false,
+                rail_bg: Color32::from_rgb(238, 242, 248),
+                canvas_bg: Color32::from_rgb(245, 247, 251),
+                inspector_bg: Color32::from_rgb(238, 242, 248),
+                bottom_bar_bg: Color32::from_rgb(231, 236, 244),
+                surface: Color32::WHITE,
+                surface_hover: Color32::from_rgb(231, 236, 244),
+                surface_active: Color32::from_rgb(220, 227, 238),
+                input_bg: Color32::from_rgb(231, 236, 244),
+                border_subtle: Color32::from_rgb(208, 215, 227),
+                border_strong: Color32::from_rgb(118, 129, 150),
+                text_primary: Color32::from_rgb(20, 24, 33),
+                text_secondary: Color32::from_rgb(80, 90, 108),
+                text_muted: Color32::from_rgb(116, 126, 144),
+                accent: Color32::from_rgb(30, 99, 214),
+                accent_hover: Color32::from_rgb(24, 80, 178),
+                accent_soft: Color32::from_rgb(216, 230, 255),
+                accent_fg: Color32::WHITE,
+                pill_active_bg: Color32::from_rgb(216, 230, 255),
+                pill_active_fg: Color32::from_rgb(8, 41, 98),
+                ok: Color32::from_rgb(15, 138, 85),
+                ok_soft: Color32::from_rgb(211, 245, 228),
+                warn: Color32::from_rgb(180, 83, 9),
+                warn_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
+                toggle_off: Color32::from_rgb(196, 204, 218),
+            },
+            AccentColor::Emerald => Self {
+                is_dark: false,
+                rail_bg: Color32::from_rgb(235, 242, 238),
+                canvas_bg: Color32::from_rgb(244, 248, 246),
+                inspector_bg: Color32::from_rgb(235, 242, 238),
+                bottom_bar_bg: Color32::from_rgb(226, 235, 230),
+                surface: Color32::WHITE,
+                surface_hover: Color32::from_rgb(226, 235, 230),
+                surface_active: Color32::from_rgb(215, 227, 220),
+                input_bg: Color32::from_rgb(226, 235, 230),
+                border_subtle: Color32::from_rgb(203, 215, 208),
+                border_strong: Color32::from_rgb(110, 130, 120),
+                text_primary: Color32::from_rgb(18, 26, 22),
+                text_secondary: Color32::from_rgb(74, 92, 83),
+                text_muted: Color32::from_rgb(108, 126, 116),
+                accent: Color32::from_rgb(13, 124, 82),
+                accent_hover: Color32::from_rgb(9, 100, 66),
+                accent_soft: Color32::from_rgb(200, 245, 223),
+                accent_fg: Color32::WHITE,
+                pill_active_bg: Color32::from_rgb(200, 245, 223),
+                pill_active_fg: Color32::from_rgb(4, 51, 31),
+                ok: Color32::from_rgb(13, 124, 82),
+                ok_soft: Color32::from_rgb(200, 245, 223),
+                warn: Color32::from_rgb(180, 83, 9),
+                warn_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
+                toggle_off: Color32::from_rgb(190, 206, 197),
+            },
+            AccentColor::Amber => Self {
+                is_dark: false,
+                rail_bg: Color32::from_rgb(244, 238, 228),
+                canvas_bg: Color32::from_rgb(250, 246, 240),
+                inspector_bg: Color32::from_rgb(244, 238, 228),
+                bottom_bar_bg: Color32::from_rgb(237, 229, 217),
+                surface: Color32::WHITE,
+                surface_hover: Color32::from_rgb(237, 229, 217),
+                surface_active: Color32::from_rgb(228, 217, 202),
+                input_bg: Color32::from_rgb(237, 229, 217),
+                border_subtle: Color32::from_rgb(219, 208, 192),
+                border_strong: Color32::from_rgb(135, 120, 101),
+                text_primary: Color32::from_rgb(28, 22, 16),
+                text_secondary: Color32::from_rgb(97, 84, 67),
+                text_muted: Color32::from_rgb(130, 116, 98),
+                accent: Color32::from_rgb(161, 92, 0),
+                accent_hover: Color32::from_rgb(132, 74, 0),
+                accent_soft: Color32::from_rgb(255, 223, 168),
+                accent_fg: Color32::WHITE,
+                pill_active_bg: Color32::from_rgb(255, 223, 168),
+                pill_active_fg: Color32::from_rgb(56, 31, 0),
+                ok: Color32::from_rgb(15, 138, 85),
+                ok_soft: Color32::from_rgb(211, 245, 228),
+                warn: Color32::from_rgb(180, 83, 9),
+                warn_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                danger: Color32::from_rgb(220, 38, 38),
+                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 24),
+                toggle_off: Color32::from_rgb(210, 198, 180),
+            },
         }
     }
 
-    pub fn resolve(pref: ThemePreference, ctx: &egui::Context) -> Self {
+    pub fn resolve(pref: ThemePreference, accent: AccentColor, ctx: &egui::Context) -> Self {
         match pref {
-            ThemePreference::Dark => Self::dark(),
-            ThemePreference::Light => Self::light(),
+            ThemePreference::Dark => Self::dark(accent),
+            ThemePreference::Light => Self::light(accent),
             ThemePreference::System => {
-                // Default to Obsidian Dark if OS portal doesn't advertise light mode.
+                // Default to Dark M3 tonal theme if OS portal doesn't advertise light mode.
                 if ctx.system_theme() == Some(egui::Theme::Light) {
-                    Self::light()
+                    Self::light(accent)
                 } else {
-                    Self::dark()
+                    Self::dark(accent)
                 }
             }
         }

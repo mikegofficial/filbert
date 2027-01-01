@@ -24,6 +24,31 @@ impl ThemePreference {
     }
 }
 
+/// Material You dynamic seed palette accent color. Defaults to `Purple` (Iris Violet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentColor {
+    #[default]
+    Purple,
+    Blue,
+    Emerald,
+    Amber,
+}
+
+impl AccentColor {
+    pub const ALL: &'static [AccentColor] =
+        &[Self::Purple, Self::Blue, Self::Emerald, Self::Amber];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Purple => "Iris Violet",
+            Self::Blue => "Studio Blue",
+            Self::Emerald => "Emerald",
+            Self::Amber => "Hazelnut Amber",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -251,6 +276,9 @@ pub struct GeneralSettings {
     /// UI color scheme preference (`system`, `light`, `dark`).
     #[serde(default)]
     pub theme: ThemePreference,
+    /// Material You seed accent color (`purple` default, `blue`, `emerald`, `amber`).
+    #[serde(default)]
+    pub accent: AccentColor,
     /// Interval in seconds between periodic age/size/trash sweeps.
     pub sweep_interval_secs: u64,
     /// Debounce delay in milliseconds after an inotify event before evaluating.
@@ -270,6 +298,7 @@ impl Default for GeneralSettings {
         Self {
             paused: false,
             theme: ThemePreference::System,
+            accent: AccentColor::Purple,
             sweep_interval_secs: 60,
             debounce_ms: 800,
             notifications_enabled: true,

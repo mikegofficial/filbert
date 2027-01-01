@@ -14,7 +14,7 @@ pub mod undo;
 pub use config::{
     Action, AiProviderKind, AiSettings, AppSweepConfig, ArchiveFormat, CollisionPolicy, Condition,
     ConditionGroup, ConditionTarget, Config, FolderWatch, GeneralSettings, MatchMode, Operator,
-    Rule, RuleOrigin, RuleScope, RuleTemplate, SizeUnit, ThemePreference, TimeUnit, TrashConfig,
+    Rule, RuleOrigin, RuleScope, RuleTemplate, SizeUnit, AccentColor, ThemePreference, TimeUnit, TrashConfig,
 };
 pub use engine::{
     ConditionTrace, EvaluationResult, FileEvaluation, FolderPreview, FolderRunReport,

@@ -80,6 +80,9 @@ pub struct FilbertApp {
     focus_command_bar: bool,
     selection: Option<Selection>,
     active_draft: Option<DraftAutomation>,
+    /// When true and viewing a Draft, display the focused 1-screen confirmation card
+    /// before revealing the full 3-pane Builder/Preview/Advanced inspector.
+    confirm_mode: bool,
     inspector: InspectorState,
 
     // Cached daemon / view data refreshed cleanly without blocking the UI thread
@@ -108,7 +111,11 @@ impl FilbertApp {
         install_fonts(&cc.egui_ctx);
 
         let mut ctrl = AppController::new();
-        let palette = Palette::resolve(ctrl.config.settings.theme, &cc.egui_ctx);
+        let palette = Palette::resolve(
+            ctrl.config.settings.theme,
+            ctrl.config.settings.accent,
+            &cc.egui_ctx,
+        );
         apply_egui_style(&cc.egui_ctx, &palette);
 
         let daemon_status = ctrl.daemon_status();
@@ -131,6 +138,7 @@ impl FilbertApp {
             focus_command_bar: false,
             selection: default_sel,
             active_draft: None,
+            confirm_mode: false,
             inspector: InspectorState::default(),
             daemon_status,
             last_daemon_poll: Instant::now(),
@@ -188,6 +196,19 @@ impl FilbertApp {
         app
     }
 
+    fn is_first_run_view(&self) -> bool {
+        self.nav == NavPage::Automations
+            && self.ctrl.config.automations.is_empty()
+            && self.active_draft.is_none()
+    }
+
+    fn is_confirm_view(&self) -> bool {
+        self.nav == NavPage::Automations
+            && self.confirm_mode
+            && self.active_draft.is_some()
+            && self.selection == Some(Selection::Draft)
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
@@ -242,10 +263,11 @@ impl FilbertApp {
         self.command_input.clear();
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
+        self.confirm_mode = true;
         self.inspector.tab = InspectorTab::Inspector;
         self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
-        self.show_toast("Draft built from example file — review and enable.");
+        self.show_toast("Draft built from example file — review and turn on.");
     }
 
     fn create_draft_from_goal(&mut self, goal_text: &str) {
@@ -275,6 +297,7 @@ impl FilbertApp {
         self.command_input.clear();
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
+        self.confirm_mode = true;
         self.inspector.tab = InspectorTab::Inspector;
         self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
@@ -299,6 +322,7 @@ impl FilbertApp {
         });
         self.nav = NavPage::Automations;
         self.selection = Some(Selection::Draft);
+        self.confirm_mode = false;
         self.inspector.tab = InspectorTab::Inspector;
         self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
@@ -635,106 +659,121 @@ impl FilbertApp {
                 },
             );
 
-            // Center: Clear Quick Rule Composer Pill + Templates + + New
-            let right_controls_w = 276.0;
-            let bar_w = (ui.available_width() - right_controls_w).clamp(240.0, 520.0);
-            let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(bar_w, 32.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(16), p.input_bg);
-            ui.painter().rect_stroke(
-                bar_rect,
-                CornerRadius::same(16),
-                Stroke::new(1.0, p.border_subtle),
-                StrokeKind::Inside,
-            );
+            // Center: Clear Quick Rule Composer Pill + consolidated + New menu
+            // Hidden during First Run & Confirm mode so only one primary CTA exists on screen.
+            if !self.is_first_run_view() && !self.is_confirm_view() {
+                let right_controls_w = 186.0;
+                let bar_w = (ui.available_width() - right_controls_w).clamp(240.0, 520.0);
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(bar_w, 32.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(16), p.input_bg);
+                ui.painter().rect_stroke(
+                    bar_rect,
+                    CornerRadius::same(16),
+                    Stroke::new(1.0, p.border_subtle),
+                    StrokeKind::Inside,
+                );
 
-            let has_text = !self.command_input.trim().is_empty();
-            ui.scope_builder(
-                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(11.0, 0.0))),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        icon_widget(
-                            ui,
-                            Icon::Sparkles,
-                            13.5,
-                            if has_text { p.accent } else { p.text_muted },
-                        );
-                        ui.add_space(2.0);
-                        let tail_w = if has_text { 76.0 } else { 28.0 };
-                        let input_w = (ui.available_width() - tail_w).max(110.0);
-                        let resp = ui.add_sized(
-                            [input_w, bar_rect.height()],
-                            egui::TextEdit::singleline(&mut self.command_input)
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::ZERO)
-                                .align(egui::Align2::LEFT_CENTER)
-                                .font(font_regular(12.8))
-                                .hint_text("Describe a rule (e.g. Delete old eBay labels) or drop a file…"),
-                        );
-                        if self.focus_command_bar {
-                            resp.request_focus();
-                            self.focus_command_bar = false;
-                        }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let goal = self.command_input.clone();
-                            self.create_draft_from_goal(&goal);
-                        }
-                        if has_text {
-                            if primary_button(ui, "Build", &p).clicked() {
+                let has_text = !self.command_input.trim().is_empty();
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(11.0, 0.0))),
+                    |ui| {
+                        ui.horizontal_centered(|ui| {
+                            icon_widget(
+                                ui,
+                                Icon::Sparkles,
+                                13.5,
+                                if has_text { p.accent } else { p.text_muted },
+                            );
+                            ui.add_space(2.0);
+                            let tail_w = if has_text { 76.0 } else { 28.0 };
+                            let input_w = (ui.available_width() - tail_w).max(110.0);
+                            let resp = ui.add_sized(
+                                [input_w, bar_rect.height()],
+                                egui::TextEdit::singleline(&mut self.command_input)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .font(font_regular(12.8))
+                                    .hint_text("Describe a rule (e.g. Delete old eBay labels) or drop a file…"),
+                            );
+                            if self.focus_command_bar {
+                                resp.request_focus();
+                                self.focus_command_bar = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 let goal = self.command_input.clone();
                                 self.create_draft_from_goal(&goal);
                             }
-                        } else if icon_button(
-                            ui,
-                            Icon::Paperclip,
-                            24.0,
-                            13.5,
-                            "Pick an example file (like an eBay shipping label PDF)…",
-                            &p,
-                        )
-                        .clicked()
-                        {
-                            self.pick_example_files_dialog();
+                            if has_text {
+                                if primary_button(ui, "Build", &p).clicked() {
+                                    let goal = self.command_input.clone();
+                                    self.create_draft_from_goal(&goal);
+                                }
+                            } else if icon_button(
+                                ui,
+                                Icon::Paperclip,
+                                24.0,
+                                13.5,
+                                "Pick an example file (like an eBay shipping label PDF)…",
+                                &p,
+                            )
+                            .clicked()
+                            {
+                                self.pick_example_files_dialog();
+                            }
+                        });
+                    },
+                );
+
+                ui.add_space(8.0);
+
+                // Consolidated quiet `+ New ▾` menu (Templates + Sample File + Blank rule)
+                let new_menu_id = ui.make_persistent_id("consolidated_new_menu");
+                let new_btn = subtle_button(ui, "+ New ▾", &p);
+                egui::Popup::menu(&new_btn)
+                    .id(new_menu_id)
+                    .show(|ui| {
+                        ui.set_min_width(270.0);
+                        ui.label(
+                            egui::RichText::new("FROM A TEMPLATE")
+                                .font(font_semibold(10.5))
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(2.0);
+                        for tpl in builtin_templates() {
+                            if ui.button(tpl.name).on_hover_text(tpl.summary).clicked() {
+                                let mut r = (tpl.build)();
+                                r.enabled = false;
+                                r.scope = self.ctrl.config.default_scope();
+                                self.active_draft = Some(DraftAutomation {
+                                    goal_text: r.name.clone(),
+                                    examples: Vec::new(),
+                                    clues: Vec::new(),
+                                    explanation: r.description.clone(),
+                                    rule: r,
+                                });
+                                self.nav = NavPage::Automations;
+                                self.selection = Some(Selection::Draft);
+                                self.confirm_mode = true;
+                                self.inspector.tab = InspectorTab::Inspector;
+                                self.inspector.inline_editor =
+                                    crate::inspector::ActiveInlineEditor::None;
+                                self.inspector.invalidate_preview();
+                                ui.close();
+                            }
                         }
-                    });
-                },
-            );
-
-            ui.add_space(6.0);
-
-            // Quiet Templates menu button
-            let tpl_id = ui.make_persistent_id("templates_popup_menu");
-            let tpl_btn = subtle_button(ui, "Templates", &p);
-            egui::Popup::menu(&tpl_btn)
-                .id(tpl_id)
-                .show(|ui| {
-                    ui.set_min_width(270.0);
-                    for tpl in builtin_templates() {
-                        if ui.button(tpl.name).on_hover_text(tpl.summary).clicked() {
-                            let mut r = (tpl.build)();
-                            r.enabled = false;
-                            r.scope = self.ctrl.config.default_scope();
-                            self.active_draft = Some(DraftAutomation {
-                                goal_text: r.name.clone(),
-                                examples: Vec::new(),
-                                clues: Vec::new(),
-                                explanation: r.description.clone(),
-                                rule: r,
-                            });
-                            self.nav = NavPage::Automations;
-                            self.selection = Some(Selection::Draft);
-                            self.inspector.tab = InspectorTab::Inspector;
-                            self.inspector.inline_editor =
-                                crate::inspector::ActiveInlineEditor::None;
-                            self.inspector.invalidate_preview();
+                        ui.separator();
+                        if ui.button("From a sample file…").clicked() {
+                            self.pick_example_files_dialog();
                             ui.close();
                         }
-                    }
-                });
-
-            if primary_button(ui, "+ New", &p).clicked() {
-                self.start_new_blank_automation();
+                        if ui.button("Blank manual rule…").clicked() {
+                            self.start_new_blank_automation();
+                            ui.close();
+                        }
+                    });
             }
 
             // Right: Native-style circular CSD Window Controls (`–`, `□`, `×`)
@@ -945,6 +984,511 @@ impl FilbertApp {
     // ========================================================================
     // ZONE 2: AUTOMATIONS MAIN CANVAS
     // ========================================================================
+
+    fn render_first_run_canvas(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        egui::ScrollArea::vertical()
+            .id_salt("first_run_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(28.0);
+                let card_w = ui.available_width().min(540.0);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(card_w);
+
+                    // Centered brand badge
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(52.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge_rect, CornerRadius::same(16), p.accent_soft);
+                    draw_filbert_logo(ui.painter(), badge_rect.shrink(11.0), p.accent);
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("What should Filbert clean up first?")
+                            .font(font_bold(24.0))
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Everything runs locally. You'll preview matching files before anything turns on.",
+                        )
+                        .font(font_regular(13.0))
+                        .color(p.text_secondary),
+                    );
+
+                    ui.add_space(20.0);
+
+                    // Single hero goal composer + sample file drop zone
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            // Goal pill input
+                            let pill_h = 40.0;
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), pill_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                bar_rect,
+                                CornerRadius::same(20),
+                                p.input_bg,
+                            );
+                            ui.painter().rect_stroke(
+                                bar_rect,
+                                CornerRadius::same(20),
+                                Stroke::new(1.0, p.border_subtle),
+                                StrokeKind::Inside,
+                            );
+                            let mut submit_goal = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(bar_rect.shrink2(Vec2::new(12.0, 0.0))),
+                                |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        icon_widget(ui, Icon::Sparkles, 15.0, p.accent);
+                                        ui.add_space(4.0);
+                                        let input_w = (ui.available_width() - 78.0).max(120.0);
+                                        let resp = ui.add_sized(
+                                            [input_w, pill_h],
+                                            egui::TextEdit::singleline(&mut self.command_input)
+                                                .frame(egui::Frame::NONE)
+                                                .margin(egui::Margin::ZERO)
+                                                .align(egui::Align2::LEFT_CENTER)
+                                                .font(font_regular(13.2))
+                                                .hint_text(
+                                                    "Describe a goal, e.g. Delete old eBay labels",
+                                                ),
+                                        );
+                                        if resp.lost_focus()
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        {
+                                            submit_goal = true;
+                                        }
+                                        if primary_button(ui, "Build", &p).clicked() {
+                                            submit_goal = true;
+                                        }
+                                    });
+                                },
+                            );
+                            if submit_goal && !self.command_input.trim().is_empty() {
+                                let goal = self.command_input.clone();
+                                self.create_draft_from_goal(&goal);
+                            }
+
+                            ui.add_space(10.0);
+
+                            // Dashed sample file drop zone trigger
+                            let drop_resp = subtle_button(
+                                ui,
+                                "Drop a file here — or pick a sample eBay label PDF…",
+                                &p,
+                            );
+                            if drop_resp.clicked() {
+                                self.pick_example_files_dialog();
+                            }
+                        });
+
+                    ui.add_space(20.0);
+
+                    // 3 one-click starter cards
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        section_heading(ui, "OR START IN ONE CLICK", &p);
+                    });
+                    ui.add_space(8.0);
+
+                    let tpls = builtin_templates();
+                    let picks: Vec<_> = tpls
+                        .iter()
+                        .filter(|t| {
+                            let n = t.name.to_ascii_lowercase();
+                            n.contains("ebay")
+                                || n.contains("screenshot")
+                                || n.contains("invoice")
+                        })
+                        .take(3)
+                        .collect();
+                    let starters: Vec<_> = if picks.len() >= 3 {
+                        picks
+                    } else {
+                        tpls.iter().take(3).collect()
+                    };
+
+                    let mut chosen_tpl = None;
+                    for (idx, tpl) in starters.iter().enumerate() {
+                        let resp = egui::Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(egui::Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (irec, _) = ui.allocate_exact_size(
+                                        Vec2::splat(36.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        irec,
+                                        CornerRadius::same(11),
+                                        p.accent_soft,
+                                    );
+                                    let icon = match idx {
+                                        0 => Icon::Trash,
+                                        1 => Icon::Image,
+                                        _ => Icon::Sparkles,
+                                    };
+                                    draw_icon(ui.painter(), irec.shrink(9.0), icon, p.accent);
+                                    ui.add_space(10.0);
+                                    ui.vertical(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tpl.name)
+                                                        .font(font_semibold(13.5))
+                                                        .color(p.text_primary),
+                                                );
+                                            },
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(tpl.summary)
+                                                        .font(font_regular(11.8))
+                                                        .color(p.text_secondary),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("→")
+                                                    .font(font_semibold(14.0))
+                                                    .color(p.text_muted),
+                                            );
+                                        },
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            chosen_tpl = Some(*tpl);
+                        }
+                        ui.add_space(8.0);
+                    }
+
+                    if let Some(tpl) = chosen_tpl {
+                        let mut r = (tpl.build)();
+                        r.enabled = false;
+                        r.scope = self.ctrl.config.default_scope();
+                        self.active_draft = Some(DraftAutomation {
+                            goal_text: r.name.clone(),
+                            examples: Vec::new(),
+                            clues: Vec::new(),
+                            explanation: r.description.clone(),
+                            rule: r,
+                        });
+                        self.selection = Some(Selection::Draft);
+                        self.confirm_mode = true;
+                        self.inspector.invalidate_preview();
+                    }
+
+                    ui.add_space(6.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("or build a rule manually")
+                                    .font(font_medium(12.2))
+                                    .color(p.text_muted)
+                                    .underline(),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.start_new_blank_automation();
+                    }
+                });
+            });
+    }
+
+    fn render_confirm_canvas(&mut self, ui: &mut Ui) {
+        let p = self.palette;
+        let Some(draft_snap) = self.active_draft.clone() else {
+            self.confirm_mode = false;
+            return;
+        };
+        let folders_snap = self.ctrl.config.folders.clone();
+        let summary = rule_one_line_summary(&draft_snap.rule, &folders_snap);
+        let preview = self.ctrl.preview_rule_scope(&draft_snap.rule);
+        let uses_ai = draft_snap.rule.uses_ai_smart_match();
+        let ai_disabled = !self.ctrl.config.ai.enabled;
+
+        let mut action_back = false;
+        let mut action_turn_on = false;
+        let mut action_customize = false;
+        let mut action_open_ai = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("confirm_draft_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(32.0);
+                let card_w = ui.available_width().min(520.0);
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(card_w);
+
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border_subtle))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::same(24))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            // Top badge + Back link
+                            ui.horizontal(|ui| {
+                                quiet_badge(ui, "Review before turning on", p.accent, p.accent_soft);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("← Back")
+                                                        .font(font_medium(12.2))
+                                                        .color(p.text_secondary),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            action_back = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(14.0);
+
+                            ui.label(
+                                egui::RichText::new(&draft_snap.rule.name)
+                                    .font(font_bold(20.0))
+                                    .color(p.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&summary)
+                                    .font(font_regular(13.5))
+                                    .color(p.text_secondary),
+                            );
+
+                            if !draft_snap.clues.is_empty() {
+                                ui.add_space(12.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    for clue in draft_snap.clues.iter().take(5) {
+                                        quiet_badge(
+                                            ui,
+                                            &clue.label,
+                                            p.text_primary,
+                                            p.surface_hover,
+                                        );
+                                    }
+                                });
+                            }
+
+                            ui.add_space(16.0);
+
+                            // Live Impact Preview card
+                            egui::Frame::new()
+                                .fill(p.rail_bg)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(egui::Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let count = preview.matched_files.len();
+                                    ui.horizontal(|ui| {
+                                        section_heading(ui, "RIGHT NOW", &p);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let txt = format!(
+                                                    "Would touch {} file{}",
+                                                    count,
+                                                    if count == 1 { "" } else { "s" }
+                                                );
+                                                let (fg, bg) = if count > 0 {
+                                                    (p.ok, p.ok_soft)
+                                                } else {
+                                                    (p.text_secondary, p.surface_active)
+                                                };
+                                                quiet_badge(ui, &txt, fg, bg);
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    if preview.matched_files.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "No files match right now — Filbert will watch for new ones automatically.",
+                                            )
+                                            .font(font_regular(12.2))
+                                            .color(p.text_secondary),
+                                        );
+                                    } else {
+                                        for (folder_name, path) in
+                                            preview.matched_files.iter().take(4)
+                                        {
+                                            let fname = path
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| path.display().to_string());
+                                            egui::Frame::new()
+                                                .fill(p.surface)
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("✓")
+                                                                .font(font_semibold(12.0))
+                                                                .color(p.ok),
+                                                        );
+                                                        ui.label(
+                                                            egui::RichText::new(&fname)
+                                                                .font(font_medium(12.2))
+                                                                .color(p.text_primary),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(folder_name)
+                                                                        .font(font_regular(11.5))
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                        if count > 4 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "+ {} more matching file(s)",
+                                                    count - 4
+                                                ))
+                                                .font(font_regular(11.5))
+                                                .color(p.text_muted),
+                                            );
+                                        }
+                                    }
+                                });
+
+                            // Inline contextual AI note (only when Smart Match is used & AI is off)
+                            if uses_ai && ai_disabled {
+                                ui.add_space(12.0);
+                                egui::Frame::new()
+                                    .fill(p.accent_soft)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            icon_widget(ui, Icon::Sparkles, 13.5, p.accent);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Offline match only — enable Ollama or add a Gemini key for smarter PDF detection.",
+                                                )
+                                                .font(font_regular(12.0))
+                                                .color(p.text_primary),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Open AI Settings")
+                                                            .font(font_semibold(12.0))
+                                                            .color(p.accent)
+                                                            .underline(),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                action_open_ai = true;
+                                            }
+                                        });
+                                    });
+                            }
+
+                            ui.add_space(18.0);
+
+                            // One clear primary CTA + Customize
+                            ui.horizontal(|ui| {
+                                if primary_button(ui, "Turn on rule", &p).clicked() {
+                                    action_turn_on = true;
+                                }
+                                ui.add_space(8.0);
+                                if subtle_button(ui, "Customize", &p).clicked() {
+                                    action_customize = true;
+                                }
+                            });
+                        });
+                });
+            });
+
+        if action_back {
+            self.active_draft = None;
+            self.confirm_mode = false;
+            self.selection = self
+                .ctrl
+                .config
+                .automations
+                .first()
+                .map(|r| Selection::Rule(r.id.clone()));
+            self.inspector.invalidate_preview();
+        } else if action_turn_on {
+            if let Some(mut draft) = self.active_draft.take() {
+                draft.rule.enabled = true;
+                draft.rule.ai_confirmed = true;
+                let new_id = draft.rule.id.clone();
+                let name = draft.rule.name.clone();
+                self.ctrl.config.automations.insert(0, draft.rule);
+                self.ctrl.save_config();
+                self.selection = Some(Selection::Rule(new_id));
+                self.confirm_mode = false;
+                self.daemon_status = self.ctrl.daemon_status();
+                self.inspector.invalidate_preview();
+                self.show_toast(format!("Turned on \"{name}\" — watching in background"));
+            }
+        } else if action_customize {
+            self.confirm_mode = false;
+            self.inspector.tab = InspectorTab::Inspector;
+        } else if action_open_ai {
+            self.nav = NavPage::Preferences;
+        }
+    }
 
     fn render_automations_canvas(&mut self, ui: &mut Ui) {
         let p = self.palette;
@@ -1325,15 +1869,20 @@ impl FilbertApp {
 
             // Right: Toast OR quiet drop hint + Run All button
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let run_lbl = if self.inspector.run_busy {
-                    "Running…"
-                } else {
-                    "Run All"
-                };
-                if subtle_button(ui, run_lbl, &p).clicked() && !self.inspector.run_busy {
-                    self.trigger_run_all();
+                if !self.is_first_run_view()
+                    && !self.is_confirm_view()
+                    && !self.ctrl.config.automations.is_empty()
+                {
+                    let run_lbl = if self.inspector.run_busy {
+                        "Running…"
+                    } else {
+                        "Run All"
+                    };
+                    if subtle_button(ui, run_lbl, &p).clicked() && !self.inspector.run_busy {
+                        self.trigger_run_all();
+                    }
+                    ui.add_space(12.0);
                 }
-                ui.add_space(12.0);
                 if let Some((ref msg, _)) = self.toast {
                     ui.label(
                         egui::RichText::new(msg)
@@ -1364,9 +1913,14 @@ impl eframe::App for FilbertApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Keep palette synchronized with ThemePreference
-        let next_palette = Palette::resolve(self.ctrl.config.settings.theme, &ctx);
-        if next_palette.is_dark != self.palette.is_dark {
+        // Keep palette synchronized with ThemePreference + AccentColor
+        let next_palette = Palette::resolve(
+            self.ctrl.config.settings.theme,
+            self.ctrl.config.settings.accent,
+            &ctx,
+        );
+        if next_palette.is_dark != self.palette.is_dark || next_palette.accent != self.palette.accent
+        {
             self.palette = next_palette;
             apply_egui_style(&ctx, &self.palette);
         }
@@ -1420,6 +1974,8 @@ impl eframe::App for FilbertApp {
 
         // Zone 3: Spacious, Resizable Right-Hand Rule Builder / Inspector Panel
         let show_inspector = self.nav == NavPage::Automations
+            && !self.is_first_run_view()
+            && !self.is_confirm_view()
             && (self.active_draft.is_some() || !self.ctrl.config.automations.is_empty());
 
         if show_inspector {
@@ -1602,7 +2158,15 @@ impl eframe::App for FilbertApp {
                     .inner_margin(egui::Margin::symmetric(24, 18)),
             )
             .show(ui, |ui| match self.nav {
-                NavPage::Automations => self.render_automations_canvas(ui),
+                NavPage::Automations => {
+                    if self.is_first_run_view() {
+                        self.render_first_run_canvas(ui);
+                    } else if self.is_confirm_view() {
+                        self.render_confirm_canvas(ui);
+                    } else {
+                        self.render_automations_canvas(ui);
+                    }
+                }
                 NavPage::Activity => {
                     match render_activity_view(
                         ui,
@@ -1700,7 +2264,11 @@ impl eframe::App for FilbertApp {
                     ) {
                         PrefsAction::None => {}
                         PrefsAction::ConfigSaved => {
-                            self.palette = Palette::resolve(self.ctrl.config.settings.theme, &ctx);
+                            self.palette = Palette::resolve(
+                                self.ctrl.config.settings.theme,
+                                self.ctrl.config.settings.accent,
+                                &ctx,
+                            );
                             apply_egui_style(&ctx, &self.palette);
                         }
                         PrefsAction::OpenAiAssistant { force_explainer } => {

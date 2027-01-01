@@ -17,7 +17,9 @@ use crate::secrets::{
     validate_loopback_url,
 };
 use crate::state::AppController;
-use crate::theme::{font_bold, font_medium, font_mono, font_regular, font_semibold, Palette};
+use crate::theme::{
+    accent_swatch, font_bold, font_medium, font_mono, font_regular, font_semibold, Palette,
+};
 use crate::widgets::{
     danger_subtle_button, icon_button, icon_primary_button, pill_button, primary_button,
     quiet_badge, section_heading, slim_toggle, subtle_button,
@@ -27,7 +29,9 @@ use filbert_core::ai_privacy::{
     build_folder_summary, generic_folder_label, parse_and_sanitize_rules, SanitizedProposal,
 };
 use filbert_core::appsweep::AppSweepScanResult;
-use filbert_core::config::{abbreviate_path, AiProviderKind, Rule, RuleScope, ThemePreference};
+use filbert_core::config::{
+    abbreviate_path, AccentColor, AiProviderKind, Rule, RuleScope, ThemePreference,
+};
 use filbert_core::metadata::format_bytes;
 use filbert_core::store::{ActivityEntry, ActivityStatus};
 use filbert_core::trash::TrashStats;
@@ -490,6 +494,56 @@ pub fn render_preferences_view(
                             .clicked()
                         {
                             ctrl.config.settings.theme = pref;
+                            ctrl.save_config();
+                            action = PrefsAction::ConfigSaved;
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("Material You Accent Palette")
+                        .font(font_medium(12.0))
+                        .color(p.text_secondary),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    for &seed in AccentColor::ALL {
+                        let active = ctrl.config.settings.accent == seed;
+                        let swatch = accent_swatch(seed, p.is_dark);
+                        let (bg, border, fg) = if active {
+                            (p.accent_soft, p.accent, p.text_primary)
+                        } else {
+                            (p.surface_hover, p.border_subtle, p.text_secondary)
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(bg)
+                            .stroke(Stroke::new(if active { 1.5 } else { 1.0 }, border))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(egui::Margin::symmetric(11, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(11.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dot_rect.center(), 5.5, swatch);
+                                    ui.label(
+                                        egui::RichText::new(seed.label())
+                                            .font(if active {
+                                                font_semibold(12.0)
+                                            } else {
+                                                font_medium(12.0)
+                                            })
+                                            .color(fg),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            ctrl.config.settings.accent = seed;
                             ctrl.save_config();
                             action = PrefsAction::ConfigSaved;
                         }
