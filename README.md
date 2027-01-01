@@ -46,6 +46,8 @@ Filbert keeps background file watching fast, minimal, and strictly offline by sp
 - **Rich Conditions, Pattern Tokens & Actions** — Match on Name, Extension, Full Name, Kind, Size, Dates, XDG Tags, Comment, Source URL, PDF Info (`Title`, `Creator`, `Producer`, `4×6` label size), Text/PDF Contents, `AI Smart Match`, Hidden/Locked/Folder state, Subfile Count, or Shell Script exit code. Actions include Move, Copy, Rename, Sort into Subfolder, Move to Trash (Freedesktop XDG Trash spec), Tags, Comment, Archive/Unarchive (`.zip` / `.tar.gz`), Lock/Unlock, Shell Script, Open With, Notify, Pause, Descend, Continue Matching, and Ignore — with SHA-256 identical-duplicate detection.
 - **Live Multi-Folder Preview & Full Undo** — Test any automation live across all scoped folders with per-condition `✓`/`✗` traces and live **Test AI**, and revert any move, rename, copy, archive, extraction, trash, tag, comment, or permission change with one-click **Undo** in Activity.
 - **XDG Trash Auto-Cleanup & Linux App Sweep** — Enforce Trash max age / max size with dry-run preview, and scan uninstalled Flatpaks, RPMs, and AppImages for orphaned config/cache folders (reviewable, never auto-deleted).
+- **Per-Folder `.filbertignore` Support** — Drop a `.filbertignore` file inside any watched folder to exclude glob patterns, subfolders (`keep-dir/`), or relative paths (`receipts/tax-*.pdf`). Blank lines, `#` comments, and inline ` #` comments are supported, and `.filbertignore` itself is always protected.
+- **Material 3 Tonal Themes & Streamlined First-Run UX** — Defaults to **Iris Violet** (Dark & Light) with switchable **Studio Blue**, **Emerald**, and **Hazelnut Amber** palettes in Preferences. Empty installs open a focused Starter Canvas with one-click starter cards and a 1-screen **Review before turning on** confirmation card.
 
 ## Quick Install on Fedora (Wayland / X11)
 
@@ -77,7 +79,7 @@ This builds the optimized release workspace and installs:
 
 ```bash
 systemctl --user status filbert.service
-filbert --status
+filbert status
 ```
 
 You can also run the UI directly without installing:
@@ -91,11 +93,14 @@ cargo run -p filbert-gui
 | Command | Action |
 |---|---|
 | `filbert` | Launch the native desktop UI |
+| `filbert list` | List watched folders (with `[.filbertignore]` markers) and automations |
+| `filbert check` | Validate config, watched folder paths, and `.filbertignore` files |
+| `filbert run` / `filbert run --dry-run` | Dry-run rules across watched folders without modifying files |
+| `filbert run --apply` | Execute enabled rules once across watched folders |
+| `filbert run --folder Downloads` | Scope a dry-run or `--apply` pass to a single watched folder |
+| `filbert status` | Show live daemon status |
 | `filbert --example FILE` | Launch Filbert with an example file fingerprinted into a reviewable Draft |
-| `filbert --status` | Show live daemon status |
 | `filbert --pause` / `--resume` | Pause or resume background watching |
-| `filbert --run-now` | Trigger an immediate sweep of all watched folders |
-| `filbert --preview ~/Downloads` | Dry-run automations against a watched folder |
 | `filbert --stop` | Stop the background daemon |
 
 ## Keyboard Shortcuts (GUI)

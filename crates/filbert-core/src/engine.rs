@@ -961,11 +961,85 @@ fn invoke_ai_worker(
     }
 }
 
+/// Name of the per-folder ignore file (similar to `.gitignore` / `.mouziignore`).
+pub const FILBERTIGNORE_FILENAME: &str = ".filbertignore";
+
+/// Parse glob patterns from `<folder_root>/.filbertignore`, ignoring blank lines and `#` comments.
+/// Supports full-line comments, inline ` #` comments, and trailing `/` directory patterns.
+pub fn load_filbertignore(folder_root: &Path) -> Vec<String> {
+    let ignore_path = folder_root.join(FILBERTIGNORE_FILENAME);
+    let Ok(raw) = fs::read_to_string(&ignore_path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            // Strip inline comments preceded by whitespace (`foo.pdf # keep this`)
+            let without_comment = trimmed
+                .split(" #")
+                .next()
+                .map(str::trim)
+                .unwrap_or(trimmed);
+            if without_comment.is_empty() {
+                return None;
+            }
+            let pat = without_comment.trim_end_matches('/').trim_start_matches("./");
+            if pat.is_empty() {
+                None
+            } else {
+                Some(pat.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Combine global ignore patterns, `.filbertignore` itself, and patterns loaded from `folder_root`.
+pub fn effective_ignore_patterns(folder_root: &Path, global_patterns: &[String]) -> Vec<String> {
+    let mut all = Vec::with_capacity(global_patterns.len() + 4);
+    all.extend(global_patterns.iter().cloned());
+    all.push(FILBERTIGNORE_FILENAME.to_string());
+    all.extend(load_filbertignore(folder_root));
+    all
+}
+
 pub fn is_globally_ignored(path: &Path, ignore_patterns: &[String]) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
+    if name == FILBERTIGNORE_FILENAME {
+        return true;
+    }
     ignore_patterns.iter().any(|g| matches_glob(g, name))
+}
+
+/// Check whether `path` matches any pattern in `ignore_patterns` by basename or relative path
+/// from `folder_root` (including directory prefix matches for subfolder ignore entries).
+pub fn is_ignored_in_folder(path: &Path, folder_root: &Path, ignore_patterns: &[String]) -> bool {
+    if is_globally_ignored(path, ignore_patterns) {
+        return true;
+    }
+    if let Ok(rel) = path.strip_prefix(folder_root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        for g in ignore_patterns {
+            if g.contains('/') && matches_glob(g, &rel_str) {
+                return true;
+            }
+            if rel_str == *g || rel_str.starts_with(&format!("{g}/")) {
+                return true;
+            }
+            if rel
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .any(|comp| matches_glob(g, comp))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Resolve rules targeting `folder` in global v2 priority order, falling back gracefully
@@ -1000,6 +1074,8 @@ pub fn preview_rule_across_scope(
         if !folder.path.is_dir() {
             continue;
         }
+        let ignore_patterns =
+            effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
         let Ok(entries) = fs::read_dir(&folder.path) else {
             continue;
         };
@@ -1011,7 +1087,7 @@ pub fn preview_rule_across_scope(
         paths.sort();
 
         for p in paths.into_iter().take(max_files_per_folder) {
-            if is_globally_ignored(&p, &config.settings.ignore_patterns) {
+            if is_ignored_in_folder(&p, &folder.path, &ignore_patterns) {
                 continue;
             }
             let Ok(meta) = FileMetadata::from_path(&p) else {
@@ -1064,6 +1140,7 @@ pub fn preview_folder(
     let mut matched_count = 0usize;
     let mut skipped_ignored_count = 0usize;
     let rules = effective_rules_for_folder(folder, config);
+    let ignore_patterns = effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
     let mut state_clone = state.clone();
 
     if let Ok(entries) = fs::read_dir(&folder.path) {
@@ -1071,7 +1148,7 @@ pub fn preview_folder(
         paths.sort();
 
         for p in paths {
-            if is_globally_ignored(&p, &config.settings.ignore_patterns) {
+            if is_ignored_in_folder(&p, &folder.path, &ignore_patterns) {
                 skipped_ignored_count += 1;
                 continue;
             }
@@ -1243,8 +1320,9 @@ fn run_folder_at_depth(
     let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     paths.sort();
 
+    let ignore_patterns = effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
     for path in paths {
-        if is_globally_ignored(&path, &config.settings.ignore_patterns) {
+        if is_ignored_in_folder(&path, &folder.path, &ignore_patterns) {
             continue;
         }
         if enforce_settle && is_file_still_settling(&path, config.settings.settle_delay_ms) {
@@ -2035,5 +2113,41 @@ Page size:      288 x 432 pts
         assert!(info.is_shipping_label_size());
         assert_eq!(info.producer, "eBay Label Service 4.2");
         assert_eq!(info.title, "eBay USPS Label");
+    }
+
+    #[test]
+    fn filbertignore_skips_matching_files_and_supports_comments() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join(FILBERTIGNORE_FILENAME),
+            "# Keep work files safe\n\n*.secret # inline comment\nkeep-dir/\nreceipts/tax-*.pdf\n",
+        )
+        .unwrap();
+        let patterns = effective_ignore_patterns(root, &[]);
+
+        // .filbertignore itself is always ignored
+        assert!(is_ignored_in_folder(&root.join(".filbertignore"), root, &patterns));
+        // Glob + inline comment
+        assert!(is_ignored_in_folder(&root.join("notes.secret"), root, &patterns));
+        // Directory prefix pattern
+        assert!(is_ignored_in_folder(
+            &root.join("keep-dir").join("file.pdf"),
+            root,
+            &patterns
+        ));
+        // Relative subpath glob
+        assert!(is_ignored_in_folder(
+            &root.join("receipts").join("tax-2026.pdf"),
+            root,
+            &patterns
+        ));
+        // Non-matching files stay untouched
+        assert!(!is_ignored_in_folder(&root.join("label.pdf"), root, &patterns));
+        assert!(!is_ignored_in_folder(
+            &root.join("receipts").join("other.pdf"),
+            root,
+            &patterns
+        ));
     }
 }
