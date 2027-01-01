@@ -6,23 +6,23 @@ A fast, bespoke native Linux (**Fedora Wayland / X11 · Rust + egui**) automated
 
 ## Screenshots
 
-### Dark Mode — Obsidian Matte & Studio Blue
+### Dark Mode — Material 3 Iris Violet (Default)
 
 ![Filbert Dark Mode](docs/screenshots/main.png)
 
-### Light Mode — Crisp Studio Daylight
+### Light Mode — Iris Violet Daylight
 
 ![Filbert Light Mode](docs/screenshots/light.png)
 
-### Drop-an-Example Fingerprinting, Multi-Folder Preview & Local-First AI
+### Streamlined First-Run Onboarding & 1-Screen Confirmation
 
-| Drop an Example File → Instant Draft | Live Multi-Folder Preview | Local-First AI & Preferences |
+| First-Run Starter Canvas | Drop an Example → 1-Screen Confirm | Material You Accent Palettes & AI |
 | :---: | :---: | :---: |
-| ![Drop-an-Example Inspector Draft](docs/screenshots/draft-example.png) | ![Live Multi-Folder Preview](docs/screenshots/preview.png) | ![Preferences and AI Setup](docs/screenshots/ai-preferences.png) |
+| ![First-Run Starter Canvas](docs/screenshots/first-run.png) | ![1-Screen Confirmation Card](docs/screenshots/draft-example.png) | ![Preferences and Material You Palettes](docs/screenshots/ai-preferences.png) |
 
-| Advanced Condition Tree & Action Stack | Audited AI Privacy Explainer |
-| :---: | :---: |
-| ![Advanced Inspector](docs/screenshots/advanced.png) | ![AI Privacy Explainer](docs/screenshots/ai-explainer.png) |
+| Live Multi-Folder Preview | Advanced Condition Tree & Action Stack | Audited AI Privacy Explainer |
+| :---: | :---: | :---: |
+| ![Live Multi-Folder Preview](docs/screenshots/preview.png) | ![Advanced Inspector](docs/screenshots/advanced.png) | ![AI Privacy Explainer](docs/screenshots/ai-explainer.png) |
 
 ## Architecture
 

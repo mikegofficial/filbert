@@ -729,9 +729,9 @@ impl FilbertApp {
 
                 ui.add_space(8.0);
 
-                // Consolidated quiet `+ New ▾` menu (Templates + Sample File + Blank rule)
+                // Consolidated quiet `+ New` menu (Templates + Sample File + Blank rule)
                 let new_menu_id = ui.make_persistent_id("consolidated_new_menu");
-                let new_btn = subtle_button(ui, "+ New ▾", &p);
+                let new_btn = subtle_button(ui, "+ New", &p);
                 egui::Popup::menu(&new_btn)
                     .id(new_menu_id)
                     .show(|ui| {
