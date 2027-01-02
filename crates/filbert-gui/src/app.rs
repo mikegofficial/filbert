@@ -108,7 +108,11 @@ pub struct FilbertApp {
 }
 
 impl FilbertApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_example: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_example: Option<PathBuf>,
+        initial_view: Option<String>,
+    ) -> Self {
         install_fonts(&cc.egui_ctx);
 
         let mut ctrl = AppController::new();
@@ -120,6 +124,15 @@ impl FilbertApp {
         apply_egui_style(&cc.egui_ctx, &palette);
 
         let daemon_status = ctrl.daemon_status();
+        let env_view = std::env::var("FILBERT_INITIAL_VIEW").ok();
+        if daemon_status.is_none()
+            && ctrl.config.settings.show_tray_icon
+            && env_view.is_none()
+            && std::env::var_os("FILBERT_NO_AUTOSTART_DAEMON").is_none()
+        {
+            maybe_revive_installed_daemon_async();
+        }
+
         let cached_activity = ctrl.get_activity(200);
         let cached_trash = ctrl.scan_trash();
 
@@ -163,8 +176,9 @@ impl FilbertApp {
             }
         }
 
-        if let Ok(view) = std::env::var("FILBERT_INITIAL_VIEW") {
+        if let Some(view) = initial_view.or(env_view) {
             match view.trim().to_ascii_lowercase().as_str() {
+                "automations" => app.nav = NavPage::Automations,
                 "activity" => app.nav = NavPage::Activity,
                 "cleanup" => app.nav = NavPage::Cleanup,
                 "preferences" => app.nav = NavPage::Preferences,
@@ -2499,4 +2513,23 @@ fn handle_borderless_window_resize(ctx: &egui::Context) {
         }
     }
 }
+
+/// If `filbert.service` is installed as a user service (or system user unit) and `filbert-daemon`
+/// is currently offline, revive it asynchronously on a background thread so opening Filbert brings
+/// the background watcher and top menu-bar indicator online without blocking startup.
+fn maybe_revive_installed_daemon_async() {
+    let user_unit_installed = dirs::config_dir()
+        .map(|d| d.join("systemd/user/filbert.service").is_file())
+        .unwrap_or(false)
+        || std::path::Path::new("/usr/lib/systemd/user/filbert.service").is_file();
+    if !user_unit_installed {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "start", "filbert.service"])
+            .output();
+    });
+}
+
 

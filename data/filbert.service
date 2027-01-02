@@ -1,7 +1,8 @@
 [Unit]
 Description=Filbert Automated File Organizer Watcher Daemon
 Documentation=https://github.com/mikegofficial/filbert
-After=graphical-session.target
+After=graphical-session.target dbus.socket
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -12,4 +13,4 @@ Slice=background.slice
 Nice=10
 
 [Install]
-WantedBy=default.target
+WantedBy=default.target graphical-session.target

@@ -28,13 +28,14 @@ A fast, bespoke native Linux (**Fedora Wayland / X11 · Rust + egui**) automated
 
 Filbert keeps background file watching fast, minimal, and strictly offline by splitting responsibilities into focused Rust binaries:
 
-- **`filbert`** — Bespoke native Rust + `egui` desktop UI (GPU-accelerated via `eframe` with bundled Inter 4.0 typography, thin-stroke Lucide vector icons, Obsidian Matte + Studio Blue Dark/Light themes, slim left rail, quiet typographic automation list, always-in-context `When → Scope → Then` Inspector with Live File Match, and full-window frosted drag-and-drop overlay). Also provides CLI helpers like `--example FILE`, `--status`, `--pause`, `--resume`, `--run-now`, and `--preview`.
-- **`filbert-daemon`** — Headless background watcher (`systemd --user` service) using Linux `inotify` + debouncing + periodic sweeps. Zero GUI, HTTP, TLS, keyring, or async runtime dependencies.
+- **`filbert`** — Bespoke native Rust + `egui` desktop UI (GPU-accelerated via `eframe` with bundled Inter 4.0 typography, thin-stroke Lucide vector icons, Material 3 Iris Violet Dark/Light themes, slim left rail, quiet typographic automation list, always-in-context `When → Scope → Then` Inspector with Live File Match, and full-window frosted drag-and-drop overlay). Also provides CLI subcommands (`list`, `check`, `run`, `status`) and flags (`--view`, `--example`, `--pause`, `--resume`, `--stop`).
+- **`filbert-daemon`** — Lightweight background watcher (`systemd --user` service) using Linux `inotify` + debouncing + periodic sweeps, plus an optional FreeDesktop `StatusNotifierItem` **top menu-bar / system tray icon** with live Watching/Paused status dot and quick controls even when the window is closed. Zero GUI toolkit, HTTP, TLS, keyring, or `tokio` dependencies.
 - **`filbert-ai-worker`** — Isolated, short-lived helper binary spawned *only* on cache miss when an automation explicitly uses `AI Smart Match` or AI draft refinement. Defaults strictly to **local Ollama / localhost** (including page-1 PDF vision so shipping labels and receipts never leave your PC).
 - **`filbert-mcp`** — Optional, 100% offline stdio MCP server for agentic IDEs (Antigravity, Claude Desktop, Cursor, VS Code, Zed).
 
 ## Features
 
+- **Persistent Top Menu-Bar Icon (Hazel-Style)** — `filbert-daemon` registers a FreeDesktop `StatusNotifierItem` indicator in your top menu bar / system tray while watching in the background, displaying a live Emerald (**Watching**) or Amber (**Paused**) badge dot, active rule & organized file counts, **Run Rules Now**, **Pause Watching**, **Recent Activity**, and one-click shortcuts into Filbert (toggleable anytime in **Preferences**).
 - **Goal-First, Multi-Folder Automations** — Start with what you want tidy instead of duplicating rules per directory. Each top-level automation targets **All Watched Folders** or any subset of folders (`Downloads + Desktop`, etc.) with global priority ordering. Existing v1 folder-scoped configs migrate losslessly to v2 on first load.
 - **Drop-an-Example Local Fingerprinter** — Drag 1–3 sample files anywhere onto the Filbert window (or launch `filbert --example ~/Downloads/label.pdf`) and Filbert inspects browser origin domain (`user.xdg.origin.url`), structured PDF metadata & page geometry (including **4×6 shipping label** detection via `pdfinfo` plus a built-in pure-Rust fallback), selectable PDF text / optional `tesseract` OCR, and filename patterns to synthesize a ready-to-review Draft with live match verification in the right Inspector.
 - **Always-in-Context Inspector (`Inspector` · `Preview` · `Advanced`)** — Edit any automation directly without modal popups via the connected vertical `When → Scope → Then` timeline and live `Live File Match` trace, switch to **Preview** for multi-folder dry runs, or open **Advanced** for the full nested `All` / `Any` / `None` condition tree, Hazel-style capture tokens, and multi-step action stacks.
@@ -54,10 +55,10 @@ Filbert keeps background file watching fast, minimal, and strictly offline by sp
 ### 1. Install dependencies
 
 ```bash
-sudo dnf install dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel cmake cargo rust gcc pkg-config libnotify poppler-utils
+sudo dnf install dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel cmake cargo rust gcc pkg-config libnotify poppler-utils gnome-shell-extension-appindicator
 ```
 
-*(Note: No GTK4 or Libadwaita development headers are required. `dbus-devel` enables FreeDesktop Secret Service key storage for optional cloud AI, `libnotify` enables desktop notifications, `poppler-utils` enables full PDF text/page-1 rendering, and optional `tesseract` enables local OCR fallback for image-only PDFs.)*
+*(Note: No GTK4 or Libadwaita development headers are required. `gnome-shell-extension-appindicator` enables top-right menu bar tray icons on Fedora GNOME — KDE Plasma and Sway/Waybar support `StatusNotifierItem` out of the box. `dbus-devel` enables FreeDesktop Secret Service key storage for optional cloud AI, `libnotify` enables desktop notifications, `poppler-utils` enables full PDF text/page-1 rendering, and optional `tesseract` enables local OCR fallback for image-only PDFs.)*
 
 ### 2. Clone, build & install
 
@@ -69,7 +70,7 @@ cd filbert
 
 This builds the optimized release workspace and installs:
 - `~/.local/bin/filbert` (native desktop GUI & CLI)
-- `~/.local/bin/filbert-daemon` (headless offline watcher daemon)
+- `~/.local/bin/filbert-daemon` (background watcher daemon + menu-bar indicator)
 - `~/.local/bin/filbert-ai-worker` (isolated AI helper binary)
 - `~/.local/bin/filbert-mcp` (offline stdio MCP server)
 - Desktop launcher (**Filbert**), scalable SVG icon & AppStream metainfo
@@ -93,6 +94,7 @@ cargo run -p filbert-gui
 | Command | Action |
 |---|---|
 | `filbert` | Launch the native desktop UI |
+| `filbert --view <PAGE>` | Open directly to `automations`, `activity`, `cleanup`, or `preferences` |
 | `filbert list` | List watched folders (with `[.filbertignore]` markers) and automations |
 | `filbert check` | Validate config, watched folder paths, and `.filbertignore` files |
 | `filbert run` / `filbert run --dry-run` | Dry-run rules across watched folders without modifying files |

@@ -36,6 +36,7 @@ rfd = "0.18"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "json"] }
 dbus-secret-service = { version = "4.2", default-features = false, features = ["crypto-rust"] }
 zeroize = "1.8"
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 filbert-core = { path = "crates/filbert-core" }
 filbert-ai-worker = { path = "crates/filbert-ai-worker" }
 

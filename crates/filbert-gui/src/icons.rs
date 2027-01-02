@@ -53,7 +53,7 @@ fn seg(painter: &Painter, rect: Rect, x1: f32, y1: f32, x2: f32, y2: f32, stroke
     painter.line_segment([pt(rect, x1, y1), pt(rect, x2, y2)], stroke);
 }
 
-/// Draw the geometric Filbert app icon (Studio Blue folder with pale hazelnut silhouette).
+/// Draw the geometric Filbert app icon (accent folder with tonal hazelnut silhouette).
 pub fn draw_filbert_logo(painter: &Painter, rect: Rect, accent: Color32) {
     let s = rect.width() / 24.0;
     // Folder tab
@@ -72,9 +72,15 @@ pub fn draw_filbert_logo(painter: &Painter, rect: Rect, accent: Color32) {
         8.2,
         Stroke::new(1.0 * s, Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
     );
-    // Stylized pale hazelnut body
-    let nut_fill = Color32::from_rgb(219, 234, 254);
-    let cap_fill = Color32::from_rgb(186, 214, 252);
+    // Stylized tonal hazelnut body derived from active accent palette
+    let tint = |white_weight: f32| -> Color32 {
+        let r = (accent.r() as f32 * (1.0 - white_weight) + 255.0 * white_weight).round() as u8;
+        let g = (accent.g() as f32 * (1.0 - white_weight) + 255.0 * white_weight).round() as u8;
+        let b = (accent.b() as f32 * (1.0 - white_weight) + 255.0 * white_weight).round() as u8;
+        Color32::from_rgb(r, g, b)
+    };
+    let nut_fill = tint(0.86);
+    let cap_fill = tint(0.68);
     painter.circle_filled(pt(rect, 12.0, 14.3), 3.6 * s, nut_fill);
     let cap_pts = vec![
         pt(rect, 8.2, 13.0),
@@ -357,12 +363,16 @@ pub fn icon_widget(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> 
     resp
 }
 
-/// Generate a crisp 64×64 RGBA Studio Blue folder-with-hazelnut icon for the OS taskbar / dock.
+/// Generate a crisp 64×64 RGBA Iris Violet folder-with-hazelnut icon for the OS taskbar / dock.
 pub fn filbert_window_icon() -> egui::IconData {
     let size = 64u32;
+    let ss = 2u32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
 
     let in_rounded_rect = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> bool {
+        if px < x0 || px > x1 || py < y0 || py > y1 {
+            return false;
+        }
         let cx = px.clamp(x0 + r, x1 - r);
         let cy = py.clamp(y0 + r, y1 - r);
         let dx = px - cx;
@@ -372,35 +382,57 @@ pub fn filbert_window_icon() -> egui::IconData {
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            let mut sum_a = 0.0f32;
+            let mut sum_r = 0.0f32;
+            let mut sum_g = 0.0f32;
+            let mut sum_b = 0.0f32;
 
-            let in_tab = in_rounded_rect(px, py, 6.0, 10.0, 29.0, 24.0, 6.0);
-            let in_body = in_rounded_rect(px, py, 6.0, 18.0, 58.0, 54.0, 8.0);
-            if !(in_tab || in_body) {
-                continue;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let px = x as f32 + (sx as f32 + 0.5) / ss as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / ss as f32;
+
+                    let in_tab = in_rounded_rect(px, py, 6.0, 10.0, 29.0, 24.0, 6.0);
+                    let in_body = in_rounded_rect(px, py, 6.0, 18.0, 58.0, 54.0, 8.0);
+                    if !(in_tab || in_body) {
+                        continue;
+                    }
+
+                    // Iris Violet #7c5cff with darker #6848e8 folder tab & subtle top sheen
+                    let mut col = if in_tab && py < 19.0 {
+                        [104.0, 72.0, 232.0]
+                    } else if py < 20.5 {
+                        [146.0, 118.0, 255.0]
+                    } else {
+                        [124.0, 92.0, 255.0]
+                    };
+
+                    // Centered pale lavender hazelnut silhouette
+                    let nx = (px - 32.0) / 10.5;
+                    let ny = (py - 37.5) / 11.5;
+                    if nx * nx + ny * ny <= 1.0 {
+                        col = if py < 32.5 {
+                            [210.0, 198.0, 255.0]
+                        } else {
+                            [245.0, 242.0, 255.0]
+                        };
+                    }
+
+                    sum_a += 1.0;
+                    sum_r += col[0];
+                    sum_g += col[1];
+                    sum_b += col[2];
+                }
             }
 
-            // Studio Blue #2e7cf6 with subtle lighter top tab
-            let mut col = if in_tab && py < 19.0 {
-                [36u8, 104, 224, 255]
-            } else {
-                [46u8, 124, 246, 255]
-            };
-
-            // Centered pale hazelnut silhouette
-            let nx = (px - 32.0) / 10.5;
-            let ny = (py - 37.5) / 11.5;
-            if nx * nx + ny * ny <= 1.0 {
-                col = if py < 32.5 {
-                    [200, 222, 255, 255]
-                } else {
-                    [246, 249, 255, 255]
-                };
+            if sum_a > 0.0 {
+                let total = (ss * ss) as f32;
+                let idx = ((y * size + x) * 4) as usize;
+                rgba[idx] = (sum_r / sum_a).round() as u8;
+                rgba[idx + 1] = (sum_g / sum_a).round() as u8;
+                rgba[idx + 2] = (sum_b / sum_a).round() as u8;
+                rgba[idx + 3] = ((sum_a / total) * 255.0).round() as u8;
             }
-
-            let idx = ((y * size + x) * 4) as usize;
-            rgba[idx..idx + 4].copy_from_slice(&col);
         }
     }
 

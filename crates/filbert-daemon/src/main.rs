@@ -22,7 +22,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+mod tray;
+
+pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static ACTIVE_IPC_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 
@@ -30,29 +32,31 @@ extern "C" fn handle_signal(_: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-struct DaemonContext {
+pub(crate) struct DaemonContext {
     /// Short-held metadata lock (status, config/state snapshots, delta merges).
     /// Never held across filesystem sweeps or external command execution.
-    shared: Mutex<SharedState>,
+    pub(crate) shared: Mutex<SharedState>,
     /// Serializes folder sweeps, trash sweeps, and undo mutations against each other
     /// while leaving `GetStatus`, `Ping`, `GetActivity`, and `SetPaused` non-blocking.
-    sweep_gate: Mutex<()>,
+    pub(crate) sweep_gate: Mutex<()>,
+    /// Top menu bar / system tray indicator (`org.kde.StatusNotifierItem`).
+    pub(crate) tray: tray::TrayManager,
 }
 
-struct SharedState {
-    config: Config,
-    state: AppState,
-    paths: StorePaths,
-    trash: TrashPaths,
-    started_at: Instant,
-    last_sweep_at: Option<Timestamp>,
-    last_trash_check: Option<Instant>,
-    last_appsweep_check: Option<Instant>,
-    last_config_mtime: Option<SystemTime>,
-    total_actions_session: u64,
-    watcher_reload: AtomicBool,
+pub(crate) struct SharedState {
+    pub(crate) config: Config,
+    pub(crate) state: AppState,
+    pub(crate) paths: StorePaths,
+    pub(crate) trash: TrashPaths,
+    pub(crate) started_at: Instant,
+    pub(crate) last_sweep_at: Option<Timestamp>,
+    pub(crate) last_trash_check: Option<Instant>,
+    pub(crate) last_appsweep_check: Option<Instant>,
+    pub(crate) last_config_mtime: Option<SystemTime>,
+    pub(crate) total_actions_session: u64,
+    pub(crate) watcher_reload: AtomicBool,
     /// Prevent feedback loops from our own xattr/rename mutations.
-    recent_actions: HashMap<PathBuf, Instant>,
+    pub(crate) recent_actions: HashMap<PathBuf, Instant>,
 }
 
 impl SharedState {
@@ -62,7 +66,7 @@ impl SharedState {
         }
     }
 
-    fn save_config(&self) {
+    pub(crate) fn save_config(&self) {
         if let Err(e) = self.paths.save_config(&self.config) {
             eprintln!("filbert-daemon: failed to save config: {e}");
         }
@@ -76,7 +80,7 @@ impl SharedState {
         self.watcher_reload.store(true, Ordering::SeqCst);
     }
 
-    fn maybe_reload_if_changed(&mut self) {
+    pub(crate) fn maybe_reload_if_changed(&mut self) {
         let cur_mtime = fs::metadata(&self.paths.config_file)
             .and_then(|m| m.modified())
             .ok();
@@ -147,7 +151,7 @@ fn merge_sweep_deltas(
 }
 
 /// Run folder rules outside `shared` lock (serialized by `sweep_gate`), merging state deltas back atomically.
-fn execute_folder_sweep(
+pub(crate) fn execute_folder_sweep(
     ctx: &DaemonContext,
     folder_id: Option<&str>,
     enforce_settle: bool,
@@ -460,6 +464,7 @@ fn main() {
             recent_actions: HashMap::new(),
         }),
         sweep_gate: Mutex::new(()),
+        tray: tray::TrayManager::new(),
     });
 
     if once {
@@ -503,6 +508,7 @@ fn main() {
 
     let mut watched_set: HashSet<PathBuf> = HashSet::new();
     sync_watches(&ctx, &mut watcher, &mut watched_set);
+    ctx.tray.sync(&ctx);
 
     println!(
         "filbert-daemon started (pid={}, socket={})",
@@ -516,13 +522,15 @@ fn main() {
     let mut debounce_deadline: Option<Instant> = None;
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
-        // Reload watches if config changed via IPC or disk edit.
+        // Reload watches & menu-bar tray visibility if config changed via IPC or disk edit.
         {
             let mut guard = ctx.shared.lock().unwrap();
             guard.maybe_reload_if_changed();
             if guard.watcher_reload.swap(false, Ordering::SeqCst) {
                 drop(guard);
                 sync_watches(&ctx, &mut watcher, &mut watched_set);
+                ctx.tray.sync(&ctx);
+                ctx.tray.refresh();
             }
         }
 
@@ -572,12 +580,19 @@ fn main() {
                 };
                 if !paused {
                     let mut retry_settle = false;
+                    let mut any_acted = false;
                     for id in ids {
                         let reps = execute_folder_sweep(&ctx, Some(&id), true);
+                        if reps.iter().any(|r| r.actions_executed > 0) {
+                            any_acted = true;
+                        }
                         if reps.iter().any(|r| r.settling_files > 0) {
                             pending_folders.insert(id);
                             retry_settle = true;
                         }
+                    }
+                    if any_acted {
+                        ctx.tray.refresh();
                     }
                     if retry_settle {
                         debounce_deadline =
@@ -589,7 +604,11 @@ fn main() {
 
         // Periodic sweep for age/size conditions, Trash, and App Sweep.
         if Instant::now() >= next_sweep {
+            let prev_actions = ctx.shared.lock().unwrap().total_actions_session;
             let (settling_ids, settle_ms) = run_periodic_maintenance(&ctx);
+            if ctx.shared.lock().unwrap().total_actions_session != prev_actions {
+                ctx.tray.refresh();
+            }
             if !settling_ids.is_empty() {
                 for id in settling_ids {
                     pending_folders.insert(id);
@@ -611,6 +630,7 @@ fn main() {
         }
     }
 
+    ctx.tray.shutdown();
     let _ = fs::remove_file(&paths.socket_path);
     let _ = ipc_handle.join();
     println!("filbert-daemon stopped cleanly.");
@@ -728,7 +748,7 @@ fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) {
     }
 }
 
-fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
+fn dispatch_request(req: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::GetStatus => {
@@ -736,26 +756,39 @@ fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
             IpcResponse::Status(guard.status())
         }
         IpcRequest::SetPaused { paused } => {
-            let mut guard = ctx.shared.lock().unwrap();
-            guard.config.settings.paused = paused;
-            guard.save_config();
-            guard.last_config_mtime = fs::metadata(&guard.paths.config_file)
-                .and_then(|m| m.modified())
-                .ok();
-            IpcResponse::Status(guard.status())
+            let status = {
+                let mut guard = ctx.shared.lock().unwrap();
+                guard.config.settings.paused = paused;
+                guard.save_config();
+                guard.last_config_mtime = fs::metadata(&guard.paths.config_file)
+                    .and_then(|m| m.modified())
+                    .ok();
+                guard.status()
+            };
+            ctx.tray.refresh();
+            IpcResponse::Status(status)
         }
         IpcRequest::ReloadConfig => {
-            let mut guard = ctx.shared.lock().unwrap();
-            guard.reload_config_from_disk();
-            IpcResponse::Status(guard.status())
+            let status = {
+                let mut guard = ctx.shared.lock().unwrap();
+                guard.reload_config_from_disk();
+                guard.status()
+            };
+            ctx.tray.sync(ctx);
+            ctx.tray.refresh();
+            IpcResponse::Status(status)
         }
         IpcRequest::RunNow { folder_id } => {
             // Explicit manual RunNow processes immediately (`enforce_settle = false`).
             let reports = execute_folder_sweep(ctx, folder_id.as_deref(), false);
+            ctx.tray.refresh();
             IpcResponse::RunReports(reports)
         }
         IpcRequest::RunRule { rule_id } => match execute_single_rule(ctx, &rule_id) {
-            Ok(reports) => IpcResponse::RunReports(reports),
+            Ok(reports) => {
+                ctx.tray.refresh();
+                IpcResponse::RunReports(reports)
+            }
             Err(message) => IpcResponse::Error { message },
         },
         IpcRequest::PreviewFolder { folder_id } => {
@@ -855,6 +888,7 @@ fn dispatch_request(req: IpcRequest, ctx: &DaemonContext) -> IpcResponse {
                     guard.save_state();
                 }
             }
+            ctx.tray.refresh();
             IpcResponse::Undo(rep)
         }
         IpcRequest::Shutdown => {

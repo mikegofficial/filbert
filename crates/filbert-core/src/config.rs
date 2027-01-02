@@ -285,6 +285,10 @@ pub struct GeneralSettings {
     pub debounce_ms: u64,
     /// Send desktop notifications when rules trigger Notify actions or App Sweep finds leftovers.
     pub notifications_enabled: bool,
+    /// Show a live Filbert status icon & quick-actions menu in the top menu bar / system tray
+    /// (`org.kde.StatusNotifierItem`).
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
     /// Global filename/glob ignore patterns (e.g. partial downloads, temp files).
     pub ignore_patterns: Vec<String>,
     /// Maximum number of activity log entries to keep.
@@ -302,6 +306,7 @@ impl Default for GeneralSettings {
             sweep_interval_secs: 60,
             debounce_ms: 800,
             notifications_enabled: true,
+            show_tray_icon: true,
             ignore_patterns: vec![
                 "*.part".into(),
                 "*.crdownload".into(),

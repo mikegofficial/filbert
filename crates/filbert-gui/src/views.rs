@@ -409,6 +409,45 @@ pub fn render_cleanup_view(
 // PREFERENCES VIEW (In-Canvas Calm Settings — Appearance, AI, Folders, Watcher, MCP)
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GnomeTraySupport {
+    NotGnome,
+    Enabled,
+    InstalledDisabled,
+    MissingExtension,
+}
+
+fn detect_gnome_tray_support() -> GnomeTraySupport {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if !desktop.to_ascii_uppercase().contains("GNOME") {
+        return GnomeTraySupport::NotGnome;
+    }
+    let has_indicator_ext = |text: &str| {
+        text.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed == "appindicatorsupport@rgcjonas.gmail.com"
+                || trimmed == "ubuntu-appindicators@ubuntu.com"
+        })
+    };
+    if let Ok(out) = std::process::Command::new("gnome-extensions")
+        .args(["list", "--enabled"])
+        .output()
+    {
+        if out.status.success() && has_indicator_ext(&String::from_utf8_lossy(&out.stdout)) {
+            return GnomeTraySupport::Enabled;
+        }
+    }
+    if let Ok(out) = std::process::Command::new("gnome-extensions")
+        .arg("list")
+        .output()
+    {
+        if out.status.success() && has_indicator_ext(&String::from_utf8_lossy(&out.stdout)) {
+            return GnomeTraySupport::InstalledDisabled;
+        }
+    }
+    GnomeTraySupport::MissingExtension
+}
+
 #[derive(Default)]
 pub struct PrefsUiState {
     pub local_url_buf: String,
@@ -418,6 +457,7 @@ pub struct PrefsUiState {
     pub status_msg: String,
     pub synced_provider: Option<AiProviderKind>,
     pub autostart_cached: Option<bool>,
+    pub gnome_tray_cached: Option<GnomeTraySupport>,
 }
 
 impl PrefsUiState {
@@ -467,6 +507,9 @@ pub fn render_preferences_view(
     prefs.sync_from_config(ctrl);
     if prefs.autostart_cached.is_none() {
         prefs.autostart_cached = Some(ctrl.is_autostart_enabled());
+    }
+    if prefs.gnome_tray_cached.is_none() {
+        prefs.gnome_tray_cached = Some(detect_gnome_tray_support());
     }
 
     ui.label(
@@ -859,8 +902,96 @@ pub fn render_preferences_view(
 
             ui.add_space(12.0);
 
-            // 4. Background Watcher
-            prefs_card(ui, "BACKGROUND WATCHER", p, |ui| {
+            // 4. Background Watcher & Menu Bar
+            prefs_card(ui, "BACKGROUND WATCHER & MENU BAR", p, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Show Filbert in top menu bar (system tray)")
+                            .font(font_regular(12.5))
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if slim_toggle(ui, &mut ctrl.config.settings.show_tray_icon, p).changed() {
+                            ctrl.save_config();
+                            action = PrefsAction::ConfigSaved;
+                        }
+                    });
+                });
+
+                if ctrl.config.settings.show_tray_icon {
+                    match prefs.gnome_tray_cached.unwrap_or(GnomeTraySupport::NotGnome) {
+                        GnomeTraySupport::InstalledDisabled => {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(p.accent_soft)
+                                .stroke(Stroke::new(1.0, p.accent))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("GNOME AppIndicator is installed on your Fedora system but currently disabled.")
+                                            .font(font_regular(11.5))
+                                            .color(p.text_primary),
+                                    );
+                                    ui.add_space(5.0);
+                                    if primary_button(ui, "Enable GNOME Top-Bar Icons", p).clicked()
+                                    {
+                                        let ok = std::process::Command::new("gnome-extensions")
+                                            .args([
+                                                "enable",
+                                                "appindicatorsupport@rgcjonas.gmail.com",
+                                            ])
+                                            .status()
+                                            .map(|s| s.success())
+                                            .unwrap_or(false);
+                                        prefs.gnome_tray_cached = Some(detect_gnome_tray_support());
+                                        action = PrefsAction::Toast(if ok {
+                                            "Enabled GNOME top-bar AppIndicator support.".into()
+                                        } else {
+                                            "Could not enable extension automatically — try logging out/in.".into()
+                                        });
+                                    }
+                                });
+                        }
+                        GnomeTraySupport::MissingExtension => {
+                            ui.add_space(6.0);
+                            egui::Frame::new()
+                                .fill(p.surface_hover)
+                                .stroke(Stroke::new(1.0, p.border_subtle))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Fedora GNOME hides menu-bar tray icons until gnome-shell-extension-appindicator is installed (log out/in once on Wayland if newly installed).")
+                                            .font(font_regular(11.5))
+                                            .color(p.text_secondary),
+                                    );
+                                    ui.add_space(5.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if subtle_button(ui, "Copy dnf Install Command", p)
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(
+                                                "sudo dnf install -y gnome-shell-extension-appindicator && gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com"
+                                                    .into(),
+                                            );
+                                            action = PrefsAction::Toast(
+                                                "Copied Fedora GNOME AppIndicator command to clipboard."
+                                                    .into(),
+                                            );
+                                        }
+                                        if subtle_button(ui, "Re-check", p).clicked() {
+                                            prefs.gnome_tray_cached =
+                                                Some(detect_gnome_tray_support());
+                                        }
+                                    });
+                                });
+                        }
+                        GnomeTraySupport::NotGnome | GnomeTraySupport::Enabled => {}
+                    }
+                }
+
+                ui.add_space(6.0);
                 let mut autostart = prefs.autostart_cached.unwrap_or(false);
                 ui.horizontal(|ui| {
                     ui.label(

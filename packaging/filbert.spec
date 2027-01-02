@@ -20,6 +20,7 @@ BuildRequires:  systemd-rpm-macros
 
 Requires:       libxkbcommon
 Requires:       mesa-libGL
+Recommends:     gnome-shell-extension-appindicator
 Recommends:     libnotify
 Recommends:     poppler-utils
 Suggests:       tesseract

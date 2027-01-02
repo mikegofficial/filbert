@@ -18,13 +18,24 @@ pub const APP_ID: &str = "io.github.mikegofficial.Filbert";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut initial_example: Option<PathBuf> = None;
+    let mut initial_view: Option<String> = None;
     if args.len() > 1 {
-        if args[1] == "--example" {
-            if let Some(p) = args.get(2) {
-                initial_example = Some(PathBuf::from(p));
+        match args[1].as_str() {
+            "--example" => {
+                if let Some(p) = args.get(2) {
+                    initial_example = Some(PathBuf::from(p));
+                }
             }
-        } else if handle_cli(&args[1..]) {
-            return;
+            "--view" => {
+                if let Some(v) = args.get(2) {
+                    initial_view = Some(v.clone());
+                }
+            }
+            _ => {
+                if handle_cli(&args[1..]) {
+                    return;
+                }
+            }
         }
     }
 
@@ -43,7 +54,13 @@ fn main() {
     if let Err(err) = eframe::run_native(
         "Filbert",
         options,
-        Box::new(move |cc| Ok(Box::new(app::FilbertApp::new(cc, initial_example)))),
+        Box::new(move |cc| {
+            Ok(Box::new(app::FilbertApp::new(
+                cc,
+                initial_example,
+                initial_view,
+            )))
+        }),
     ) {
         eprintln!("filbert: failed to launch GUI: {err}");
         std::process::exit(1);
@@ -62,6 +79,7 @@ fn handle_cli(args: &[String]) -> bool {
                 "Filbert — Automated file organizer for Linux\n\n\
                 Usage:\n  \
                   filbert                         Launch the native desktop UI\n  \
+                  filbert --view <PAGE>           Open directly to automations | activity | cleanup | preferences\n  \
                   filbert list                    List watched folders and automations\n  \
                   filbert check                   Validate config, folders, and .filbertignore files\n  \
                   filbert run [--dry-run|--apply] Preview (default) or apply rules once\n  \
