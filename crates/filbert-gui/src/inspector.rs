@@ -21,7 +21,7 @@ use filbert_core::config::{
     TimeUnit,
 };
 use filbert_core::engine::{EvaluationResult, RuleScopePreview};
-use filbert_core::fingerprint::{ExampleClue, ExampleInspection};
+use filbert_core::fingerprint::{ExampleClue, ExampleInspection, ParseConfidence};
 use filbert_core::metadata::FileKind;
 use filbert_core::pattern::{ACTION_TOKENS, MATCH_TOKENS};
 use std::path::PathBuf;
@@ -48,6 +48,7 @@ pub struct DraftAutomation {
     pub examples: Vec<ExampleInspection>,
     pub clues: Vec<ExampleClue>,
     pub explanation: String,
+    pub confidence: ParseConfidence,
     pub rule: Rule,
 }
 

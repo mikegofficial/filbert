@@ -592,6 +592,28 @@ pub fn render_preferences_view(
                         }
                     }
                 });
+
+                ui.add_space(12.0);
+                draw_hairline(ui, p);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Use system window titlebar (Wayland / GTK)")
+                            .font(font_regular(12.5))
+                            .color(p.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if slim_toggle(ui, &mut ctrl.config.settings.use_native_decorations, p)
+                            .changed()
+                        {
+                            ctrl.save_config();
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(
+                                ctrl.config.settings.use_native_decorations,
+                            ));
+                            action = PrefsAction::ConfigSaved;
+                        }
+                    });
+                });
             });
 
             ui.add_space(12.0);

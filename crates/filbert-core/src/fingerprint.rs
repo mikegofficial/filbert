@@ -394,6 +394,16 @@ fn truncate_clue(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Confidence assessment returned by the deterministic natural-language parser.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ParseConfidence {
+    #[default]
+    High,
+    Ambiguous {
+        reasons: Vec<String>,
+    },
+}
+
 /// Output of local draft synthesis from a natural-language goal and/or dropped example file(s).
 #[derive(Debug, Clone)]
 pub struct SynthesizedDraft {
@@ -401,18 +411,22 @@ pub struct SynthesizedDraft {
     pub clues: Vec<ExampleClue>,
     pub explanation: String,
     pub used_ai_smart_match: bool,
+    pub confidence: ParseConfidence,
 }
 
 /// Parse plain-English goal + optional dropped example file(s) into a ready-to-review draft
-/// automation. Works 100% locally with zero AI calls, and automatically proposes local
-/// `AI Smart Match` when an image-only PDF lacks deterministic text/origin/metadata clues.
+/// automation. Works 100% locally with zero AI calls, parses compound clauses (`unless`/`except`,
+/// subfolder grouping, tags, origin domains, relative time windows), and surfaces `ParseConfidence`
+/// so ambiguous phrasing can seamlessly hand off to local Ollama when enabled.
 pub fn synthesize_draft_from_goal_and_examples(
     goal: &str,
     examples: &[ExampleInspection],
     default_scope: RuleScope,
 ) -> SynthesizedDraft {
     let goal_trimmed = goal.trim();
-    let goal_lower = goal_trimmed.to_lowercase();
+    let (positive_raw, negative_raw) = split_exclusion_clause(goal_trimmed);
+    let pos_trimmed = positive_raw.trim();
+    let pos_lower = pos_trimmed.to_lowercase();
 
     let mut clues: Vec<ExampleClue> = examples
         .iter()
@@ -424,11 +438,13 @@ pub fn synthesize_draft_from_goal_and_examples(
 
     let mut conditions: Vec<ConditionNode> = Vec::new();
     let mut used_ai_smart_match = false;
+    let mut matched_concrete_signal = !examples.is_empty();
     let mut explanation_parts: Vec<String> = Vec::new();
 
-    // 1. Determine file kind from examples first, else from goal text.
-    let inferred_kind = infer_kind(examples, &goal_lower);
+    // 1. Determine file kind from examples first, else from positive goal clause.
+    let inferred_kind = infer_kind(examples, &pos_lower);
     if let Some(kind) = inferred_kind {
+        matched_concrete_signal = true;
         conditions.push(ConditionNode::Leaf(Condition::new(
             ConditionTarget::Kind,
             Operator::Is,
@@ -501,7 +517,7 @@ pub fn synthesize_draft_from_goal_and_examples(
             .iter()
             .all(|ex| ex.meta.kind == FileKind::Pdf && !ex.has_text_layer)
         {
-            let desc = derive_smart_match_description(goal_trimmed, examples);
+            let desc = derive_smart_match_description(pos_trimmed, examples);
             conditions.push(ConditionNode::Leaf(Condition::new(
                 ConditionTarget::AiSmartMatch,
                 Operator::Matches,
@@ -523,12 +539,11 @@ pub fn synthesize_draft_from_goal_and_examples(
             )));
             explanation_parts.push(format!("Matched by filename prefix \"{prefix}\""));
         }
-    } else if !goal_trimmed.is_empty() {
+    } else if !pos_trimmed.is_empty() {
         // No dropped examples: check for a specific file extension first (e.g. "Move GIF files"
         // should match .gif specifically rather than every .png/.jpg image!), then semantic matchers.
-        if let Some(ext) = infer_specific_extension(&goal_lower) {
-            // Replace generic Kind condition with precise Extension condition when user named a format
-            // (keep Pdf as Kind == pdf since it's 1:1 and idiomatic).
+        if let Some(ext) = infer_specific_extension(&pos_lower) {
+            matched_concrete_signal = true;
             if ext != "pdf" {
                 conditions.retain(|n| {
                     !matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::Kind)
@@ -542,7 +557,8 @@ pub fn synthesize_draft_from_goal_and_examples(
             }
         }
 
-        if let Some((target, op, val, note)) = infer_goal_matcher(&goal_lower, goal_trimmed) {
+        if let Some((target, op, val, note)) = infer_goal_matcher(&pos_lower, pos_trimmed) {
+            matched_concrete_signal = true;
             if target == ConditionTarget::AiSmartMatch {
                 used_ai_smart_match = true;
                 clues.push(ExampleClue {
@@ -555,21 +571,45 @@ pub fn synthesize_draft_from_goal_and_examples(
         }
     }
 
-    // 3. Parse optional age threshold from goal (e.g., "older than 24 hours", "older than a week",
-    //    "more than 24 hours old"). If the user simply says "old" / "stale" without a number,
-    //    add a sensible default age check they can tweak in one click.
-    if let Some((op, num, unit)) = parse_time_threshold(&goal_lower) {
+    // 2b. Positive XDG tag & origin domain matchers ("tagged work", "from amazon.com").
+    if let Some(tag) = extract_tag_from_clause(pos_trimmed) {
+        matched_concrete_signal = true;
+        conditions.push(ConditionNode::Leaf(Condition::new(
+            ConditionTarget::Tags,
+            Operator::Contains,
+            tag.clone(),
+        )));
+        explanation_parts.push(format!("Tagged \"{tag}\""));
+    }
+    if let Some(domain) = extract_origin_domain_from_clause(&pos_lower) {
+        matched_concrete_signal = true;
+        if !conditions.iter().any(|n| {
+            matches!(n, ConditionNode::Leaf(c) if c.target == ConditionTarget::SourceUrl)
+        }) {
+            conditions.push(ConditionNode::Leaf(Condition::new(
+                ConditionTarget::SourceUrl,
+                Operator::Contains,
+                domain.clone(),
+            )));
+            explanation_parts.push(format!("Downloaded from {domain}"));
+        }
+    }
+
+    // 3. Parse optional age / calendar window threshold ("older than 24 hours", "last month", etc.).
+    if let Some((op, num, unit)) = parse_time_threshold(&pos_lower) {
+        matched_concrete_signal = true;
         conditions.push(ConditionNode::Leaf(Condition::with_time(
             ConditionTarget::DateModified,
             op,
             num.to_string(),
             unit,
         )));
-    } else if goal_lower
+    } else if pos_lower
         .split(|c: char| !c.is_alphanumeric())
         .any(|w| matches!(w, "old" | "older" | "stale" | "expired" | "aging"))
     {
-        let (num, unit) = if goal_lower.contains("label") {
+        matched_concrete_signal = true;
+        let (num, unit) = if pos_lower.contains("label") {
             ("24", TimeUnit::Hours)
         } else {
             ("14", TimeUnit::Days)
@@ -582,8 +622,9 @@ pub fn synthesize_draft_from_goal_and_examples(
         )));
     }
 
-    // 4. Parse optional size threshold from goal (e.g., "larger than 50 MB").
-    if let Some((op, num, unit)) = parse_size_threshold(&goal_lower) {
+    // 4. Parse optional size threshold ("larger than 50 MB").
+    if let Some((op, num, unit)) = parse_size_threshold(&pos_lower) {
+        matched_concrete_signal = true;
         conditions.push(ConditionNode::Leaf(Condition::with_size(
             ConditionTarget::Size,
             op,
@@ -592,25 +633,61 @@ pub fn synthesize_draft_from_goal_and_examples(
         )));
     }
 
-    // Guarantee at least one safe, non-surprising condition so the draft is valid.
-    if conditions.is_empty() {
-        let fallback_kind = inferred_kind.unwrap_or(FileKind::Document);
-        conditions.push(ConditionNode::Leaf(Condition::new(
-            ConditionTarget::Kind,
-            Operator::Is,
-            fallback_kind.key(),
-        )));
+    // 4b. Parse optional negative / exclusion clause ("unless tagged tax", "except final")
+    //     into a nested MatchMode::None group so excluded files never match.
+    if let Some(ref neg_clause) = negative_raw {
+        let (neg_nodes, neg_summary) = parse_negative_clause(neg_clause);
+        if !neg_nodes.is_empty() {
+            conditions.push(ConditionNode::Group(ConditionGroup::new(
+                MatchMode::None,
+                neg_nodes,
+            )));
+            explanation_parts.push(format!("Excluding {neg_summary}"));
+        }
     }
 
-    // 5. Infer action(s) from goal — strictly non-destructive unless user explicitly asked to trash/delete!
-    let actions = infer_actions(goal_trimmed, &goal_lower, inferred_kind, examples);
+    // Guarantee at least one safe, non-surprising condition so the draft is valid.
+    let mut ambiguity_reasons = Vec::new();
+    if conditions.is_empty() || (!goal_trimmed.is_empty() && !matched_concrete_signal) {
+        if conditions.is_empty() {
+            let fallback_kind = inferred_kind.unwrap_or(FileKind::Document);
+            conditions.push(ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Kind,
+                Operator::Is,
+                fallback_kind.key(),
+            )));
+        }
+        if !goal_trimmed.is_empty() && !matched_concrete_signal {
+            ambiguity_reasons.push(
+                "No specific file type or keyword was recognized offline — defaulted to Documents."
+                    .into(),
+            );
+        }
+    }
+    if has_unresolved_semantic_clause(&pos_lower) {
+        ambiguity_reasons.push(
+            "Semantic grouping or vague criteria (e.g. by vendor/client/topic) can be refined with AI."
+                .into(),
+        );
+    }
+
+    // 5. Infer action(s) from positive goal — strictly non-destructive unless user explicitly asked to trash/delete!
+    let actions = infer_actions(pos_trimmed, &pos_lower, inferred_kind, examples);
 
     // 6. Craft a clean, human-readable automation title.
-    let name = derive_rule_title(goal_trimmed, examples, &actions, inferred_kind);
+    let name = derive_rule_title(pos_trimmed, examples, &actions, inferred_kind);
     let explanation = if explanation_parts.is_empty() {
         "Built from your goal — click any step to adjust.".into()
     } else {
         explanation_parts.join(" · ")
+    };
+
+    let confidence = if ambiguity_reasons.is_empty() {
+        ParseConfidence::High
+    } else {
+        ParseConfidence::Ambiguous {
+            reasons: ambiguity_reasons,
+        }
     };
 
     let rule = Rule {
@@ -636,6 +713,7 @@ pub fn synthesize_draft_from_goal_and_examples(
         clues,
         explanation,
         used_ai_smart_match,
+        confidence,
     }
 }
 
@@ -1131,6 +1209,199 @@ fn extract_subject_phrase(goal: &str) -> String {
     }
 }
 
+/// Split a plain-English goal into `(positive_clause, Option<negative_clause>)` on natural
+/// exclusion keywords (`unless`, `except`, `excluding`, `but not`) so negative terms never
+/// pollute positive subject, time, or destination extraction.
+fn split_exclusion_clause(goal_trimmed: &str) -> (String, Option<String>) {
+    static RE_EXCL: OnceLock<Regex> = OnceLock::new();
+    let re = RE_EXCL.get_or_init(|| {
+        Regex::new(r"(?i)\s+\b(?:unless|except(?:\s+for)?|excluding|but\s+not)\b\s+(.+)$")
+            .unwrap()
+    });
+    if let Some(caps) = re.captures(goal_trimmed) {
+        let full_match = caps.get(0).unwrap();
+        let pos = goal_trimmed[..full_match.start()]
+            .trim()
+            .trim_end_matches([',', ';'])
+            .trim()
+            .to_string();
+        let neg = caps.get(1).unwrap().as_str().trim().to_string();
+        if !pos.is_empty() && !neg.is_empty() {
+            return (pos, Some(neg));
+        }
+    }
+    (goal_trimmed.to_string(), None)
+}
+
+fn extract_tag_from_clause(clause_raw: &str) -> Option<String> {
+    static RE_TAG: OnceLock<Regex> = OnceLock::new();
+    let re = RE_TAG.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(?:tagged(?:\s+as|\s+with)?|with\s+tag|has\s+tag)\s+["']?([A-Za-z0-9_-]{2,32})["']?"#,
+        )
+        .unwrap()
+    });
+    re.captures(clause_raw)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+}
+
+fn extract_origin_domain_from_clause(clause_lower: &str) -> Option<String> {
+    static RE_DOM: OnceLock<Regex> = OnceLock::new();
+    const ALLOWED_TLDS: &[&str] = &[
+        "com", "org", "net", "io", "gov", "edu", "co", "uk", "de", "ca", "us", "app", "dev",
+        "ai", "cc", "shop", "store", "me", "tv", "info", "biz",
+    ];
+    let re = RE_DOM.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:downloaded\s+from|from)\s+(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b",
+        )
+        .unwrap()
+    });
+    for caps in re.captures_iter(clause_lower) {
+        let dom = caps.get(1)?.as_str();
+        let tld = dom.rsplit('.').next().unwrap_or("");
+        if ALLOWED_TLDS.contains(&tld) {
+            return Some(root_domain(dom));
+        }
+    }
+    None
+}
+
+fn parse_negative_clause(neg_raw: &str) -> (Vec<ConditionNode>, String) {
+    let trimmed = neg_raw
+        .trim()
+        .trim_matches(['"', '\'', '.', '!', ';'])
+        .trim();
+    let lower = trimmed.to_lowercase();
+    let mut items = Vec::new();
+    let mut summaries = Vec::new();
+
+    if let Some(tag) = extract_tag_from_clause(trimmed) {
+        items.push(ConditionNode::Leaf(Condition::new(
+            ConditionTarget::Tags,
+            Operator::Contains,
+            tag.clone(),
+        )));
+        summaries.push(format!("tagged \"{tag}\""));
+    }
+    if let Some((op, num, unit)) = parse_time_threshold(&lower) {
+        items.push(ConditionNode::Leaf(Condition::with_time(
+            ConditionTarget::DateModified,
+            op,
+            num.to_string(),
+            unit,
+        )));
+        summaries.push(format!("{} {} {}", op.label(), num, unit.label()));
+    }
+    if let Some((op, num, unit)) = parse_size_threshold(&lower) {
+        items.push(ConditionNode::Leaf(Condition::with_size(
+            ConditionTarget::Size,
+            op,
+            num.clone(),
+            unit,
+        )));
+        summaries.push(format!("size {} {} {}", op.label(), num, unit.label()));
+    }
+    if let Some(dom) = extract_origin_domain_from_clause(&lower) {
+        items.push(ConditionNode::Leaf(Condition::new(
+            ConditionTarget::SourceUrl,
+            Operator::Contains,
+            dom.clone(),
+        )));
+        summaries.push(format!("from {dom}"));
+    }
+    if has_word(&lower, "locked") || lower.contains("read-only") {
+        items.push(ConditionNode::Leaf(Condition::new(
+            ConditionTarget::IsLocked,
+            Operator::IsTrue,
+            "",
+        )));
+        summaries.push("locked files".into());
+    }
+    if has_word(&lower, "hidden") {
+        items.push(ConditionNode::Leaf(Condition::new(
+            ConditionTarget::IsHidden,
+            Operator::IsTrue,
+            "",
+        )));
+        summaries.push("hidden files".into());
+    }
+
+    if items.is_empty() {
+        if let Some(ext) = infer_specific_extension(&lower) {
+            items.push(ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Extension,
+                Operator::Is,
+                ext.clone(),
+            )));
+            summaries.push(format!(".{ext} files"));
+        } else {
+            let mut token = trimmed;
+            for prefix in [
+                "they are ",
+                "it is ",
+                "files ",
+                "file ",
+                "named ",
+                "called ",
+                "name contains ",
+                "containing ",
+                "with ",
+            ] {
+                if token.len() > prefix.len() && token[..prefix.len()].eq_ignore_ascii_case(prefix)
+                {
+                    token = token[prefix.len()..].trim();
+                }
+            }
+            let token = token.trim_matches(['"', '\'']).trim();
+            if !token.is_empty() {
+                items.push(ConditionNode::Leaf(Condition::new(
+                    ConditionTarget::Name,
+                    Operator::Contains,
+                    token,
+                )));
+                summaries.push(format!("name containing \"{token}\""));
+            }
+        }
+    }
+
+    (items, summaries.join(" or "))
+}
+
+fn has_unresolved_semantic_clause(pos_lower: &str) -> bool {
+    static RE_SEMANTIC_BY: OnceLock<Regex> = OnceLock::new();
+    let re = RE_SEMANTIC_BY.get_or_init(|| {
+        Regex::new(
+            r"(?i)\bby\s+(?:vendor|sender|company|merchant|client|customer|author|topic|subject|project)\b",
+        )
+        .unwrap()
+    });
+    re.is_match(pos_lower)
+}
+
+fn infer_subfolder_grouping(goal_lower: &str) -> Option<String> {
+    if goal_lower.contains("by year and month")
+        || goal_lower.contains("by year/month")
+        || goal_lower.contains("by month")
+    {
+        Some("{date_modified:%Y-%m}".into())
+    } else if goal_lower.contains("by year") {
+        Some("{date_modified:%Y}".into())
+    } else if goal_lower.contains("by date") || goal_lower.contains("by day") {
+        Some("{date_modified:%Y-%m-%d}".into())
+    } else if goal_lower.contains("by kind")
+        || goal_lower.contains("by file type")
+        || goal_lower.contains("by type")
+    {
+        Some("{kind}".into())
+    } else if goal_lower.contains("by extension") || goal_lower.contains("by format") {
+        Some("{ext|lower}".into())
+    } else {
+        None
+    }
+}
+
 fn word_or_digits_to_u64(s: &str) -> Option<u64> {
     if let Ok(n) = s.parse::<u64>() {
         return Some(n);
@@ -1157,6 +1428,7 @@ fn word_or_digits_to_u64(s: &str) -> Option<u64> {
 
 fn parse_time_threshold(goal_lower: &str) -> Option<(Operator, u64, TimeUnit)> {
     static RE_TIME: OnceLock<Regex> = OnceLock::new();
+    static RE_CALENDAR: OnceLock<Regex> = OnceLock::new();
     if goal_lower.contains("fortnight") {
         return Some((Operator::OlderThan, 2, TimeUnit::Weeks));
     }
@@ -1206,6 +1478,28 @@ fn parse_time_threshold(goal_lower: &str) -> Option<(Operator, u64, TimeUnit)> {
         };
         return Some((op, num, unit));
     }
+
+    // Natural calendar windows ("today", "yesterday", "last week", "past month", "last quarter")
+    let re_cal = RE_CALENDAR.get_or_init(|| {
+        Regex::new(r"(?i)\b(today|yesterday|(?:last|past)\s+(?:week|month|quarter|year))\b")
+            .unwrap()
+    });
+    if let Some(caps) = re_cal.captures(goal_lower) {
+        let phrase = caps.get(1)?.as_str().to_ascii_lowercase();
+        if phrase == "today" {
+            return Some((Operator::InTheLast, 24, TimeUnit::Hours));
+        } else if phrase == "yesterday" {
+            return Some((Operator::InTheLast, 2, TimeUnit::Days));
+        } else if phrase.ends_with("week") {
+            return Some((Operator::InTheLast, 7, TimeUnit::Days));
+        } else if phrase.ends_with("month") {
+            return Some((Operator::InTheLast, 30, TimeUnit::Days));
+        } else if phrase.ends_with("quarter") {
+            return Some((Operator::InTheLast, 90, TimeUnit::Days));
+        } else if phrase.ends_with("year") {
+            return Some((Operator::InTheLast, 12, TimeUnit::Months));
+        }
+    }
     None
 }
 
@@ -1245,16 +1539,14 @@ fn extract_destination_phrase(goal_raw: &str, goal_lower: &str) -> Option<String
     static RE_PUT_IN: OnceLock<Regex> = OnceLock::new();
     static RE_TRAIL_CLAUSE: OnceLock<Regex> = OnceLock::new();
 
-    let re_to = RE_TO_DEST.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:to|into|onto)\s+(.+)$").unwrap()
-    });
+    let re_to = RE_TO_DEST.get_or_init(|| Regex::new(r"(?i)\b(?:to|into|onto)\s+(.+)$").unwrap());
     let re_put = RE_PUT_IN.get_or_init(|| {
         Regex::new(r"(?i)^(?:please\s+)?(?:automatically\s+)?(?:put|place)\s+.+?\s+(?:in|inside)\s+(.+)$")
             .unwrap()
     });
     let re_trail = RE_TRAIL_CLAUSE.get_or_init(|| {
         Regex::new(
-            r"(?i)\s+(?:from|in|on|inside|within|across|older\s+than|newer\s+than|more\s+than|less\s+than|after|over|under|larger\s+than|bigger\s+than|smaller\s+than|when|if)\b.*$",
+            r"(?i)\s+(?:from|in|on|inside|within|across|older\s+than|newer\s+than|more\s+than|less\s+than|after|over|under|larger\s+than|bigger\s+than|smaller\s+than|when|if|tagged|with\s+tag|downloaded\s+from|by\s+(?:year|month|date|day|kind|type|file\s+type|extension|format|vendor|sender|company|merchant|client|customer|author|topic|subject|project))\b.*$",
         )
         .unwrap()
     });
@@ -1465,6 +1757,16 @@ fn is_explicit_destructive_goal(goal_lower: &str) -> bool {
         || goal_lower.contains("recycle bin")
 }
 
+fn append_optional_grouping(mut base: Vec<Action>, sub_pat: Option<String>) -> Vec<Action> {
+    if let Some(pattern) = sub_pat {
+        base.push(Action::SortIntoSubfolder {
+            pattern,
+            collision: CollisionPolicy::Rename,
+        });
+    }
+    base
+}
+
 fn infer_actions(
     goal_raw: &str,
     goal_lower: &str,
@@ -1485,6 +1787,7 @@ fn infer_actions(
         .split(|c: char| !c.is_ascii_alphanumeric())
         .next()
         .unwrap_or("");
+    let subfolder_grouping = infer_subfolder_grouping(goal_lower);
 
     // 2. Explicit Ignore / Skip
     if matches!(lead_verb, "ignore" | "skip")
@@ -1506,7 +1809,7 @@ fn infer_actions(
     let has_dest_clause = extract_destination_phrase(goal_raw, goal_lower).is_some();
     if matches!(lead_verb, "compress")
         || (lead_verb == "zip" && !goal_lower.contains("zip file"))
-        || (lead_verb == "archive" && !has_dest_clause)
+        || (lead_verb == "archive" && !has_dest_clause && subfolder_grouping.is_none())
         || goal_lower.contains("compress into")
         || goal_lower.contains("into a zip")
     {
@@ -1531,22 +1834,24 @@ fn infer_actions(
         "move" | "put" | "send" | "transfer" | "file" | "relocate" | "place" | "archive"
     ) || has_word(goal_lower, "move");
 
-    // 6. Explicit destination phrase ("to the movies folder", "to Pictures", "into ~/Documents/Taxes", etc.)
+    // 6. Explicit destination phrase ("to the movies folder", "to Documents by year", etc.)
     if let Some(dest_phrase) = extract_destination_phrase(goal_raw, goal_lower) {
         let dest = resolve_standard_or_home_folder(&dest_phrase);
-        if is_copy {
-            return vec![Action::Copy {
+        let base = if is_copy {
+            vec![Action::Copy {
                 destination: dest,
                 collision: CollisionPolicy::Rename,
-            }];
-        }
-        return vec![Action::Move {
-            destination: dest,
-            collision: CollisionPolicy::Rename,
-        }];
+            }]
+        } else {
+            vec![Action::Move {
+                destination: dest,
+                collision: CollisionPolicy::Rename,
+            }]
+        };
+        return append_optional_grouping(base, subfolder_grouping);
     }
 
-    // 7. Implicit destination keywords without "to" (e.g. "file tax documents", "file invoices")
+    // 7. Implicit destination keywords without "to" (e.g. "file tax documents", "archive receipts by year")
     if goal_lower.contains("tax")
         || goal_lower.contains("finance")
         || goal_lower.contains("invoice")
@@ -1563,34 +1868,44 @@ fn infer_actions(
         } else {
             dest = dest.join("Finance");
         }
-        return vec![Action::Move {
-            destination: dest,
-            collision: CollisionPolicy::Rename,
-        }];
+        return append_optional_grouping(
+            vec![Action::Move {
+                destination: dest,
+                collision: CollisionPolicy::Rename,
+            }],
+            subfolder_grouping,
+        );
     }
 
     // 8. If the user said "move" or "copy" without a recognizable target folder, pick the safe
     //    standard folder for that file kind — NEVER MoveToTrash!
     if is_copy {
-        return vec![Action::Copy {
-            destination: default_safe_destination_for_kind(inferred_kind),
-            collision: CollisionPolicy::Rename,
-        }];
+        return append_optional_grouping(
+            vec![Action::Copy {
+                destination: default_safe_destination_for_kind(inferred_kind),
+                collision: CollisionPolicy::Rename,
+            }],
+            subfolder_grouping,
+        );
     }
     if is_move {
-        return vec![Action::Move {
-            destination: default_safe_destination_for_kind(inferred_kind),
-            collision: CollisionPolicy::Rename,
-        }];
+        return append_optional_grouping(
+            vec![Action::Move {
+                destination: default_safe_destination_for_kind(inferred_kind),
+                collision: CollisionPolicy::Rename,
+            }],
+            subfolder_grouping,
+        );
     }
 
-    // 9. Sort / Organize / Group
-    if has_word(goal_lower, "sort")
+    // 9. Sort / Organize / Group (e.g. "sort downloads by kind", "organize files by year")
+    if subfolder_grouping.is_some()
+        || has_word(goal_lower, "sort")
         || has_word(goal_lower, "organize")
         || has_word(goal_lower, "group")
     {
         return vec![Action::SortIntoSubfolder {
-            pattern: "{date_modified:%Y-%m}".into(),
+            pattern: subfolder_grouping.unwrap_or_else(|| "{date_modified:%Y-%m}".into()),
             collision: CollisionPolicy::Rename,
         }];
     }
@@ -1846,6 +2161,107 @@ mod tests {
             }
             other => panic!("expected Action::Move to Music, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn compound_receipts_last_month_by_year_unless_tagged_tax() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move receipts from last month to Documents by year unless tagged tax",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert_eq!(draft.confidence, ParseConfidence::High);
+        assert!(draft.rule.root_group.items.iter().any(|n| {
+            matches!(
+                n,
+                ConditionNode::Leaf(c)
+                    if c.target == ConditionTarget::DateModified
+                        && c.operator == Operator::InTheLast
+                        && c.value == "30"
+                        && c.time_unit == TimeUnit::Days
+            )
+        }));
+        assert!(draft.rule.root_group.items.iter().any(|n| {
+            matches!(
+                n,
+                ConditionNode::Group(g)
+                    if g.mode == MatchMode::None
+                        && g.items.iter().any(|sub| matches!(
+                            sub,
+                            ConditionNode::Leaf(c)
+                                if c.target == ConditionTarget::Tags && c.value == "tax"
+                        ))
+            )
+        }));
+        assert_eq!(draft.rule.actions.len(), 2);
+        assert!(
+            matches!(&draft.rule.actions[0], Action::Move { destination, .. } if destination.ends_with("Documents"))
+        );
+        assert!(
+            matches!(&draft.rule.actions[1], Action::SortIntoSubfolder { pattern, .. } if pattern == "{date_modified:%Y}")
+        );
+    }
+
+    #[test]
+    fn delete_screenshots_older_than_week_except_final_creates_none_group() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Delete screenshots older than a week except final",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(matches!(
+            draft.rule.actions.as_slice(),
+            [Action::MoveToTrash]
+        ));
+        assert!(draft.rule.root_group.items.iter().any(|n| {
+            matches!(
+                n,
+                ConditionNode::Group(g)
+                    if g.mode == MatchMode::None
+                        && g.items.iter().any(|sub| matches!(
+                            sub,
+                            ConditionNode::Leaf(c)
+                                if c.target == ConditionTarget::Name && c.value == "final"
+                        ))
+            )
+        }));
+    }
+
+    #[test]
+    fn parses_origin_domain_and_positive_tag_conditions() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Move PDFs downloaded from amazon.com tagged work to Finance",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert_eq!(draft.confidence, ParseConfidence::High);
+        assert!(draft.rule.root_group.items.iter().any(|n| {
+            matches!(
+                n,
+                ConditionNode::Leaf(c)
+                    if c.target == ConditionTarget::SourceUrl && c.value == "amazon.com"
+            )
+        }));
+        assert!(draft.rule.root_group.items.iter().any(|n| {
+            matches!(
+                n,
+                ConditionNode::Leaf(c)
+                    if c.target == ConditionTarget::Tags && c.value == "work"
+            )
+        }));
+    }
+
+    #[test]
+    fn semantic_by_vendor_clause_marks_parse_confidence_ambiguous() {
+        let draft = synthesize_draft_from_goal_and_examples(
+            "Archive receipts from last quarter by vendor unless tagged tax",
+            &[],
+            RuleScope::AllWatched,
+        );
+        assert!(
+            matches!(draft.confidence, ParseConfidence::Ambiguous { .. }),
+            "by vendor should flag ParseConfidence::Ambiguous for local Ollama auto-handoff"
+        );
     }
 }
 

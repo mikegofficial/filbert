@@ -1042,6 +1042,9 @@ pub fn is_ignored_in_folder(path: &Path, folder_root: &Path, ignore_patterns: &[
     false
 }
 
+/// Hard ceiling on recursive subfolder watch & sweep depth so deep project trees remain bounded.
+pub const MAX_WATCH_SUBFOLDER_DEPTH: u32 = 5;
+
 /// Resolve rules targeting `folder` in global v2 priority order, falling back gracefully
 /// to legacy `folder.rules` if a caller constructed an unmigrated v1 fixture.
 pub fn effective_rules_for_folder<'a>(folder: &'a FolderWatch, config: &'a Config) -> Vec<&'a Rule> {
@@ -1054,6 +1057,82 @@ pub fn effective_rules_for_folder<'a>(folder: &'a FolderWatch, config: &'a Confi
         }
     }
     rules
+}
+
+/// Effective subfolder recursion depth (`0` unless at least one enabled rule targeting `folder`
+/// includes `Action::DescendSubfolders`).
+pub fn folder_effective_watch_depth(folder: &FolderWatch, config: &Config) -> u32 {
+    effective_rules_for_folder(folder, config)
+        .into_iter()
+        .filter(|r| {
+            r.enabled
+                && r.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::DescendSubfolders))
+        })
+        .map(|r| r.max_subfolder_depth.clamp(1, MAX_WATCH_SUBFOLDER_DEPTH))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Breadth-first discovery of watchable directories under `folder.path` up to
+/// `folder_effective_watch_depth(folder, config)`, capped at `max_dirs` so `inotify` watches
+/// remain strictly bounded. Never follows symlinks, hidden dot-directories, or `.filbertignore` dirs.
+pub fn collect_watch_directories(
+    folder: &FolderWatch,
+    config: &Config,
+    max_dirs: usize,
+) -> Vec<PathBuf> {
+    if max_dirs == 0 || !folder.path.is_dir() {
+        return Vec::new();
+    }
+    let max_depth = folder_effective_watch_depth(folder, config);
+    if max_depth == 0 {
+        return vec![folder.path.clone()];
+    }
+
+    let ignore_patterns =
+        effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
+    let mut out = vec![folder.path.clone()];
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((folder.path.clone(), 0u32));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= max_depth || out.len() >= max_dirs {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        subdirs.sort();
+
+        for sub in subdirs {
+            if out.len() >= max_dirs {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&sub) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            if sub
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                continue;
+            }
+            if is_ignored_in_folder(&sub, &folder.path, &ignore_patterns) {
+                continue;
+            }
+            out.push(sub.clone());
+            queue.push_back((sub, depth + 1));
+        }
+    }
+
+    out
 }
 
 /// Preview a single automation across every watched folder in its `RuleScope`.
@@ -1076,15 +1155,22 @@ pub fn preview_rule_across_scope(
         }
         let ignore_patterns =
             effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
-        let Ok(entries) = fs::read_dir(&folder.path) else {
-            continue;
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
+        let watch_dirs = collect_watch_directories(folder, config, 128);
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for dir in watch_dirs {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut dir_files: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                dir_files.sort();
+                paths.extend(dir_files);
+                if paths.len() >= max_files_per_folder {
+                    break;
+                }
+            }
+        }
 
         for p in paths.into_iter().take(max_files_per_folder) {
             if is_ignored_in_folder(&p, &folder.path, &ignore_patterns) {
@@ -1130,7 +1216,8 @@ pub fn preview_rule_across_scope(
     }
 }
 
-/// Dry-run preview of every entry in a watched folder against all its rules.
+/// Dry-run preview of every entry in a watched folder against all its rules (including descended
+/// subfolders when an active `Action::DescendSubfolders` rule applies to `folder`).
 pub fn preview_folder(
     folder: &FolderWatch,
     config: &Config,
@@ -1143,11 +1230,20 @@ pub fn preview_folder(
     let ignore_patterns = effective_ignore_patterns(&folder.path, &config.settings.ignore_patterns);
     let mut state_clone = state.clone();
 
-    if let Ok(entries) = fs::read_dir(&folder.path) {
+    let watch_dirs = collect_watch_directories(folder, config, 128);
+    for (dir_idx, dir) in watch_dirs.into_iter().enumerate() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         paths.sort();
 
         for p in paths {
+            // Inside descended subdirectories, skip nested directory rows already traversed by watch_dirs
+            // so preview lists actionable files cleanly without duplicate folder rows.
+            if dir_idx > 0 && p.is_dir() {
+                continue;
+            }
             if is_ignored_in_folder(&p, &folder.path, &ignore_patterns) {
                 skipped_ignored_count += 1;
                 continue;
@@ -1195,7 +1291,13 @@ pub fn preview_folder(
                     {
                         ignored = true;
                         matched_rule = Some(rule.name.clone());
-                    } else if !rule
+                    } else if !rule.actions.iter().all(|a| {
+                        matches!(
+                            a,
+                            crate::config::Action::DescendSubfolders
+                                | crate::config::Action::ContinueMatching
+                        )
+                    }) && !rule
                         .actions
                         .iter()
                         .any(|a| matches!(a, crate::config::Action::ContinueMatching))
@@ -1206,9 +1308,17 @@ pub fn preview_folder(
                 }
             }
 
+            let display_name = if dir_idx > 0 {
+                p.strip_prefix(&folder.path)
+                    .map(|rel| rel.to_string_lossy().into_owned())
+                    .unwrap_or(meta.full_name)
+            } else {
+                meta.full_name
+            };
+
             files.push(FileEvaluation {
                 file_path: p,
-                file_name: meta.full_name,
+                file_name: display_name,
                 matched_rule_name: matched_rule,
                 ignored,
                 rules: traces,
@@ -1281,7 +1391,17 @@ pub fn run_folder_settled(
     trash: &TrashPaths,
     enforce_settle: bool,
 ) -> FolderRunReport {
-    run_folder_at_depth(folder, &folder.path, 0, 3, config, state, trash, enforce_settle)
+    let max_depth = folder_effective_watch_depth(folder, config).max(MAX_WATCH_SUBFOLDER_DEPTH);
+    run_folder_at_depth(
+        folder,
+        &folder.path,
+        0,
+        max_depth,
+        config,
+        state,
+        trash,
+        enforce_settle,
+    )
 }
 
 fn is_file_still_settling(path: &Path, settle_delay_ms: u64) -> bool {
@@ -1418,7 +1538,6 @@ fn process_single_path(
             continue;
         }
 
-        report.matched_files += 1;
         let counter = state.next_counter(&folder.id);
         let exec_ctx = ActionExecContext {
             rule_name: &rule.name,
@@ -1430,35 +1549,50 @@ fn process_single_path(
         };
         let outcome = execute_actions(&rule.actions, &current_path, &exec_ctx);
 
-        let status = if outcome.error.is_some() {
-            report.errors += 1;
-            ActivityStatus::Error
-        } else if outcome.ignored {
-            ActivityStatus::Ignored
-        } else if outcome.skipped {
-            ActivityStatus::Skipped
-        } else {
-            report.actions_executed += 1;
-            ActivityStatus::Success
-        };
+        // Pure traversal rules (`DescendSubfolders`) should recurse silently without polluting
+        // Activity or inflating file-organized counts on every sweep.
+        let pure_descend_only = outcome.descend_subfolders
+            && outcome.error.is_none()
+            && outcome.undo_records.is_empty()
+            && rule.actions.iter().all(|a| {
+                matches!(
+                    a,
+                    Action::DescendSubfolders | Action::ContinueMatching
+                )
+            });
 
-        if !outcome.ignored {
-            state.bump_rule_match(&rule.id, &outcome.final_path);
-            state.record_activity(
-                ActivityEntry {
-                    id: Uuid::new_v4().to_string(),
-                    timestamp: Timestamp::now(),
-                    folder_name: folder.name.clone(),
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    file_path: current_path.clone(),
-                    summary: outcome.summaries.join(" • "),
-                    status,
-                    error: outcome.error.clone(),
-                    undo_records: outcome.undo_records,
-                },
-                config.settings.max_activity_entries,
-            );
+        if !pure_descend_only {
+            report.matched_files += 1;
+            let status = if outcome.error.is_some() {
+                report.errors += 1;
+                ActivityStatus::Error
+            } else if outcome.ignored {
+                ActivityStatus::Ignored
+            } else if outcome.skipped {
+                ActivityStatus::Skipped
+            } else {
+                report.actions_executed += 1;
+                ActivityStatus::Success
+            };
+
+            if !outcome.ignored {
+                state.bump_rule_match(&rule.id, &outcome.final_path);
+                state.record_activity(
+                    ActivityEntry {
+                        id: Uuid::new_v4().to_string(),
+                        timestamp: Timestamp::now(),
+                        folder_name: folder.name.clone(),
+                        rule_id: rule.id.clone(),
+                        rule_name: rule.name.clone(),
+                        file_path: current_path.clone(),
+                        summary: outcome.summaries.join(" • "),
+                        status,
+                        error: outcome.error.clone(),
+                        undo_records: outcome.undo_records,
+                    },
+                    config.settings.max_activity_entries,
+                );
+            }
         }
 
         // Never follow a directory symlink when descending into subfolders.
@@ -1466,15 +1600,13 @@ fn process_single_path(
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false);
 
-        if outcome.descend_subfolders
-            && is_real_dir
-            && depth < max_depth.min(rule.max_subfolder_depth)
-        {
+        let rule_depth_cap = rule.max_subfolder_depth.clamp(1, MAX_WATCH_SUBFOLDER_DEPTH);
+        if outcome.descend_subfolders && is_real_dir && depth < max_depth.min(rule_depth_cap) {
             let sub = run_folder_at_depth(
                 folder,
                 &outcome.final_path,
                 depth + 1,
-                rule.max_subfolder_depth,
+                rule_depth_cap,
                 config,
                 state,
                 trash,
@@ -2230,5 +2362,97 @@ Page size:      288 x 432 pts
             dest.join("move_me.mp4").exists(),
             "unprotected video should be moved to Videos"
         );
+    }
+
+    #[test]
+    fn descend_subfolders_watch_discovery_preview_parity_and_quiet_traversal() {
+        use crate::config::RuleScope;
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("Downloads");
+        let dest = tmp.path().join("Sorted");
+        fs::create_dir_all(src.join("SubA")).unwrap();
+        fs::create_dir_all(src.join("IgnoredSub")).unwrap();
+        fs::create_dir_all(src.join(".hidden")).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        // Create symlink directory that must never be watched or traversed
+        let outside = tmp.path().join("Outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("LinkOut")).unwrap();
+
+        fs::write(src.join(".filbertignore"), "IgnoredSub/\n").unwrap();
+        fs::write(src.join("SubA/nested_report.txt"), b"hello nested").unwrap();
+        fs::write(src.join("IgnoredSub/skip.txt"), b"ignored").unwrap();
+
+        let fid = "f-dl".to_string();
+        let folder = FolderWatch {
+            id: fid.clone(),
+            name: "Downloads".into(),
+            path: src.clone(),
+            enabled: true,
+            rules: Vec::new(),
+        };
+
+        let mut descend_rule = Rule::new("Descend Folders");
+        descend_rule.enabled = true;
+        descend_rule.max_subfolder_depth = 2;
+        descend_rule.scope = RuleScope::Folders {
+            folder_ids: vec![fid.clone()],
+        };
+        descend_rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Kind,
+                Operator::Is,
+                "folder",
+            ))],
+        );
+        descend_rule.actions = vec![Action::DescendSubfolders];
+
+        let mut txt_rule = Rule::new("Move Text");
+        txt_rule.enabled = true;
+        txt_rule.scope = RuleScope::Folders {
+            folder_ids: vec![fid],
+        };
+        txt_rule.root_group = ConditionGroup::new(
+            MatchMode::All,
+            vec![ConditionNode::Leaf(Condition::new(
+                ConditionTarget::Extension,
+                Operator::Is,
+                "txt",
+            ))],
+        );
+        txt_rule.actions = vec![Action::Move {
+            destination: dest.clone(),
+            collision: CollisionPolicy::Rename,
+        }];
+
+        let cfg = Config {
+            folders: vec![folder.clone()],
+            automations: vec![descend_rule, txt_rule.clone()],
+            ..Default::default()
+        };
+
+        let watched = collect_watch_directories(&folder, &cfg, 32);
+        assert_eq!(watched, vec![src.clone(), src.join("SubA")]);
+
+        let mut state = AppState::default();
+        let folder_prev = preview_folder(&folder, &cfg, &state);
+        assert_eq!(folder_prev.matched_count, 1);
+        assert!(folder_prev
+            .files
+            .iter()
+            .any(|f| f.file_name == "SubA/nested_report.txt"));
+
+        let rule_prev = preview_rule_across_scope(&txt_rule, &cfg, &state, 50);
+        assert_eq!(rule_prev.matched_files.len(), 1);
+
+        let trash = TrashPaths::from_root(tmp.path().join("Trash"));
+        let rep = run_folder(&folder, &cfg, &mut state, &trash);
+        assert_eq!(rep.actions_executed, 1);
+        assert!(dest.join("nested_report.txt").exists());
+        // Pure DescendSubfolders traversal must not pollute activity log (only the 1 moved file!).
+        assert_eq!(state.activity.len(), 1);
+        assert_eq!(state.activity[0].rule_name, "Move Text");
     }
 }

@@ -36,7 +36,7 @@ Filbert keeps background file watching fast, minimal, and strictly offline by sp
 ## Features
 
 - **Persistent Top Menu-Bar Icon (Hazel-Style)** — `filbert-daemon` registers a FreeDesktop `StatusNotifierItem` indicator in your top menu bar / system tray while watching in the background, displaying a live Emerald (**Watching**) or Amber (**Paused**) badge dot, active rule & organized file counts, **Run Rules Now**, **Pause Watching**, **Recent Activity**, and one-click shortcuts into Filbert (toggleable anytime in **Preferences**).
-- **Goal-First, Multi-Folder Automations** — Start with what you want tidy instead of duplicating rules per directory. Each top-level automation targets **All Watched Folders** or any subset of folders (`Downloads + Desktop`, etc.) with global priority ordering. Existing v1 folder-scoped configs migrate losslessly to v2 on first load.
+- **Goal-First Compound Natural-Language Composer** — Describe rules naturally (`"Move receipts from last month to Documents by year unless tagged tax"`, `"Delete screenshots older than a week except final"`, `"Move PDFs downloaded from amazon.com tagged work to Finance"`). Parses `unless`/`except` exclusions into `None` groups, chains subfolder grouping (`by year`, `by month`, `by kind`, `by extension`), never guesses destructive `Move to Trash` unless explicitly asked, and automatically hands off ambiguous phrasing to local Ollama when enabled.
 - **Drop-an-Example Local Fingerprinter** — Drag 1–3 sample files anywhere onto the Filbert window (or launch `filbert --example ~/Downloads/label.pdf`) and Filbert inspects browser origin domain (`user.xdg.origin.url`), structured PDF metadata & page geometry (including **4×6 shipping label** detection via `pdfinfo` plus a built-in pure-Rust fallback), selectable PDF text / optional `tesseract` OCR, and filename patterns to synthesize a ready-to-review Draft with live match verification in the right Inspector.
 - **Always-in-Context Inspector (`Inspector` · `Preview` · `Advanced`)** — Edit any automation directly without modal popups via the connected vertical `When → Scope → Then` timeline and live `Live File Match` trace, switch to **Preview** for multi-folder dry runs, or open **Advanced** for the full nested `All` / `Any` / `None` condition tree, Hazel-style capture tokens, and multi-step action stacks.
 - **Optional Local-First `AI Smart Match`** — Classify messy real-world documents (e.g., rasterized eBay/UPS/USPS shipping labels or scanned receipts) with plain-English descriptions.
@@ -44,15 +44,28 @@ Filbert keeps background file watching fast, minimal, and strictly offline by sp
   - `filbert-daemon` and `filbert-mcp` have **zero** GUI, HTTP, TLS, keyring, or `tokio` dependencies — enforced automatically in CI.
   - Cloud APIs (Google Gemini / Anthropic Claude) require **explicit per-automation opt-in**, scrub PII (emails, tracking numbers, street addresses, amounts, `/home/<user>` paths), **never attach raw images**, show a mandatory literal JSON Payload Preview before sending, and store keys in **FreeDesktop Secret Service** (GNOME Keyring / Fedora `oo7-daemon` / KeePassXC) rather than `config.json`.
   - AI-generated and dropped-example drafts always start disabled until you explicitly review and click **Enable Automation**.
-- **Rich Conditions, Pattern Tokens & Actions** — Match on Name, Extension, Full Name, Kind, Size, Dates, XDG Tags, Comment, Source URL, PDF Info (`Title`, `Creator`, `Producer`, `4×6` label size), Text/PDF Contents, `AI Smart Match`, Hidden/Locked/Folder state, Subfile Count, or Shell Script exit code. Actions include Move, Copy, Rename, Sort into Subfolder, Move to Trash (Freedesktop XDG Trash spec), Tags, Comment, Archive/Unarchive (`.zip` / `.tar.gz`), Lock/Unlock, Shell Script, Open With, Notify, Pause, Descend, Continue Matching, and Ignore — with SHA-256 identical-duplicate detection.
-- **Live Multi-Folder Preview & Full Undo** — Test any automation live across all scoped folders with per-condition `✓`/`✗` traces and live **Test AI**, and revert any move, rename, copy, archive, extraction, trash, tag, comment, or permission change with one-click **Undo** in Activity.
+- **Rich Conditions, Bounded Recursive Subfolders & Full Undo** — Match on Name, Extension, Full Name, Kind, Size, Dates, XDG Tags, Comment, Source URL, PDF Info (`Title`, `Creator`, `Producer`, `4×6` label size), Text/PDF Contents, `AI Smart Match`, Hidden/Locked/Folder state, Subfile Count, or Shell Script exit code. Bounded recursive `inotify` watches and preview parity activate automatically when `Descend into Subfolders` is used, and every move, rename, copy, archive, extraction, trash, tag, comment, or permission change can be reverted with one-click **Undo**.
 - **XDG Trash Auto-Cleanup & Linux App Sweep** — Enforce Trash max age / max size with dry-run preview, and scan uninstalled Flatpaks, RPMs, and AppImages for orphaned config/cache folders (reviewable, never auto-deleted).
-- **Per-Folder `.filbertignore` Support** — Drop a `.filbertignore` file inside any watched folder to exclude glob patterns, subfolders (`keep-dir/`), or relative paths (`receipts/tax-*.pdf`). Blank lines, `#` comments, and inline ` #` comments are supported, and `.filbertignore` itself is always protected.
-- **Material 3 Tonal Themes & Streamlined First-Run UX** — Defaults to **Iris Violet** (Dark & Light) with switchable **Studio Blue**, **Emerald**, and **Hazelnut Amber** palettes in Preferences. Empty installs open a focused Starter Canvas with one-click starter cards and a 1-screen **Review before turning on** confirmation card.
+- **Per-Folder `.filbertignore` Support** — Drop a `.filbertignore` file inside any watched folder (or right-click any watched folder in the left rail → **Open / Create `.filbertignore`**) to exclude glob patterns, subfolders (`keep-dir/`), or relative paths (`receipts/tax-*.pdf`).
+- **Material 3 Tonal Themes & Native Wayland Polish** — Defaults to **Iris Violet** (Dark & Light) with switchable **Studio Blue**, **Emerald**, and **Hazelnut Amber** palettes, right-click context menus on automations and watched folders, and an optional **Use system window titlebar (Wayland / GTK)** toggle in Preferences.
 
-## Quick Install on Fedora (Wayland / X11)
+## Quick Install on Fedora / Linux (Wayland & X11)
 
-### 1. Install dependencies
+### Option A — Zero-Compile Prebuilt Release (SHA-256 Verified, ~3 Seconds)
+
+Install prebuilt user-local binaries (`~/.local/bin`, no `sudo` required) or the native Fedora `.rpm` directly from [GitHub Releases](https://github.com/mikegofficial/filbert/releases):
+
+```bash
+# User-local install (~/.local/bin + desktop entry + systemd --user service):
+curl -fsSL https://raw.githubusercontent.com/mikegofficial/filbert/main/scripts/install-release.sh | bash
+
+# Or install the native Fedora .rpm via dnf (verifies SHA256SUMS.txt first):
+curl -fsSL https://raw.githubusercontent.com/mikegofficial/filbert/main/scripts/install-release.sh | bash -s -- --rpm
+```
+
+### Option B — Build & Install from Source
+
+#### 1. Install build dependencies (Fedora)
 
 ```bash
 sudo dnf install dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel cmake cargo rust gcc pkg-config libnotify poppler-utils gnome-shell-extension-appindicator
@@ -60,7 +73,7 @@ sudo dnf install dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel cm
 
 *(Note: No GTK4 or Libadwaita development headers are required. `gnome-shell-extension-appindicator` enables top-right menu bar tray icons on Fedora GNOME — KDE Plasma and Sway/Waybar support `StatusNotifierItem` out of the box. `dbus-devel` enables FreeDesktop Secret Service key storage for optional cloud AI, `libnotify` enables desktop notifications, `poppler-utils` enables full PDF text/page-1 rendering, and optional `tesseract` enables local OCR fallback for image-only PDFs.)*
 
-### 2. Clone, build & install
+#### 2. Clone, build & install
 
 ```bash
 git clone https://github.com/mikegofficial/filbert.git
@@ -76,7 +89,7 @@ This builds the optimized release workspace and installs:
 - Desktop launcher (**Filbert**), scalable SVG icon & AppStream metainfo
 - `systemd --user` service (`filbert.service`) enabled and started automatically
 
-### 3. Check the background watcher
+#### 3. Check the background watcher
 
 ```bash
 systemctl --user status filbert.service
@@ -105,16 +118,20 @@ cargo run -p filbert-gui
 | `filbert --pause` / `--resume` | Pause or resume background watching |
 | `filbert --stop` | Stop the background daemon |
 
-## Keyboard Shortcuts (GUI)
+## Keyboard & Mouse Shortcuts (GUI)
 
 | Shortcut | Action |
 |---|---|
-| `/` | Focus the top command bar (filter or describe a new automation) |
+| `/` | Focus the top command bar (describe a new automation) |
+| `↑` / `↓` | Step through automations in the center list |
 | `Ctrl+N` | New blank automation |
+| `Ctrl+D` | Duplicate selected automation (staged paused) |
 | `Ctrl+O` | Watch another folder |
 | `Ctrl+R` | Run active automations now |
 | `Ctrl+,` | Open Preferences & AI Setup |
+| `Ctrl+W` | Close window (watcher stays active in top menu bar) |
 | `Esc` | Close modal or return to Automations |
+| Right-click row / folder | Quick context menu (Run Now, Duplicate, Copy JSON, `.filbertignore`, etc.) |
 
 ## Pattern Token Quick Reference
 

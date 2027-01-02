@@ -135,7 +135,7 @@ impl AppController {
     }
 
     pub fn run_now(&mut self, folder_id: Option<&str>) -> Vec<FolderRunReport> {
-        if let Ok(IpcResponse::RunReports(reps)) = send_request(
+        if let Ok(IpcResponse::RunReports { reports: reps }) = send_request(
             &self.paths.socket_path,
             &IpcRequest::RunNow {
                 folder_id: folder_id.map(|s| s.to_string()),
@@ -164,7 +164,7 @@ impl AppController {
     }
 
     pub fn run_rule(&mut self, rule_id: &str) -> Vec<FolderRunReport> {
-        if let Ok(IpcResponse::RunReports(reps)) = send_request(
+        if let Ok(IpcResponse::RunReports { reports: reps }) = send_request(
             &self.paths.socket_path,
             &IpcRequest::RunRule {
                 rule_id: rule_id.to_string(),
@@ -239,7 +239,7 @@ impl AppController {
     }
 
     pub fn get_activity(&mut self, limit: usize) -> Vec<ActivityEntry> {
-        if let Ok(IpcResponse::Activity(list)) = send_request(
+        if let Ok(IpcResponse::Activity { items: list }) = send_request(
             &self.paths.socket_path,
             &IpcRequest::GetActivity { limit },
         ) {

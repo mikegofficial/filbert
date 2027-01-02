@@ -1254,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "filbert-ai-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dbus-secret-service",
  "filbert-core",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "filbert-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "flate2",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "filbert-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "filbert-core",
@@ -1296,12 +1296,13 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "tempfile",
  "walkdir",
 ]
 
 [[package]]
 name = "filbert-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "eframe",
@@ -1312,13 +1313,14 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
  "zeroize",
 ]
 
 [[package]]
 name = "filbert-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "filbert-core",
  "jiff",

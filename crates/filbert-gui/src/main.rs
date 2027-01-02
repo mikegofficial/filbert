@@ -39,12 +39,19 @@ fn main() {
         }
     }
 
+    let paths_boot = StorePaths::default_xdg();
+    let use_native_decorations = if paths_boot.config_file.exists() {
+        paths_boot.load_config().settings.use_native_decorations
+    } else {
+        false
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
             .with_title("Filbert")
             .with_icon(icons::filbert_window_icon())
-            .with_decorations(false)
+            .with_decorations(use_native_decorations)
             .with_inner_size([1240.0, 760.0])
             .with_min_inner_size([920.0, 580.0])
             .with_drag_and_drop(true),

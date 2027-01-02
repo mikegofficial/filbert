@@ -23,7 +23,8 @@ pub use engine::{
 pub use fingerprint::{
     ai_cache_key, inspect_example_file, scrub_document_text,
     synthesize_draft_from_goal_and_examples, ClueKind, ExampleClue, ExampleInspection,
-    RedactedExampleSummary, SmartMatchRequest, SmartMatchResponse, SynthesizedDraft,
+    ParseConfidence, RedactedExampleSummary, SmartMatchRequest, SmartMatchResponse,
+    SynthesizedDraft,
 };
 pub use ipc::{DaemonStatus, IpcRequest, IpcResponse};
 pub use metadata::{FileKind, FileMetadata, PdfInfo};

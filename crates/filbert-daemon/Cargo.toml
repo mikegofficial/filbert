@@ -21,3 +21,6 @@ walkdir.workspace = true
 dirs.workspace = true
 libc.workspace = true
 ksni.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

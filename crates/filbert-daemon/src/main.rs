@@ -545,6 +545,19 @@ fn main() {
                         for p in &event.paths {
                             for folder in &guard.config.folders {
                                 if folder.enabled && p.starts_with(&folder.path) {
+                                    // If a new subdirectory was created inside a folder with active
+                                    // DescendSubfolders rules, immediately reload watches so nested
+                                    // writes are captured live.
+                                    if matches!(event.kind, EventKind::Create(_))
+                                        && p.is_dir()
+                                        && !watched_set.contains(p)
+                                        && filbert_core::engine::folder_effective_watch_depth(
+                                            folder,
+                                            &guard.config,
+                                        ) > 0
+                                    {
+                                        guard.watcher_reload.store(true, Ordering::SeqCst);
+                                    }
                                     // Ignore bursts triggered by our own recent action within 2s.
                                     let cooled = guard
                                         .recent_actions
@@ -646,6 +659,9 @@ fn is_relevant_event(kind: &EventKind) -> bool {
     )
 }
 
+const MAX_WATCHES_PER_FOLDER: usize = 256;
+const MAX_TOTAL_INOTIFY_WATCHES: usize = 1024;
+
 fn sync_watches(
     ctx: &Arc<DaemonContext>,
     watcher: &mut RecommendedWatcher,
@@ -653,13 +669,26 @@ fn sync_watches(
 ) {
     let desired: HashSet<PathBuf> = {
         let guard = ctx.shared.lock().unwrap();
-        guard
+        let mut dirs = HashSet::new();
+        for folder in guard
             .config
             .folders
             .iter()
             .filter(|f| f.enabled && f.path.is_dir())
-            .map(|f| f.path.clone())
-            .collect()
+        {
+            let remaining = MAX_TOTAL_INOTIFY_WATCHES.saturating_sub(dirs.len());
+            if remaining == 0 {
+                break;
+            }
+            for dir in filbert_core::engine::collect_watch_directories(
+                folder,
+                &guard.config,
+                MAX_WATCHES_PER_FOLDER.min(remaining),
+            ) {
+                dirs.insert(dir);
+            }
+        }
+        dirs
     };
 
     for old in watched_set.difference(&desired).cloned().collect::<Vec<_>>() {
@@ -716,6 +745,7 @@ fn run_ipc_loop(listener: UnixListener, ctx: Arc<DaemonContext>) {
 }
 
 fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let Ok(read_clone) = stream.try_clone() else {
@@ -740,11 +770,16 @@ fn handle_client(stream: UnixStream, ctx: Arc<DaemonContext>) {
         }
     };
 
-    if let Ok(mut out) = serde_json::to_string(&resp) {
-        out.push('\n');
-        let mut w = stream;
-        let _ = w.write_all(out.as_bytes());
-        let _ = w.flush();
+    match serde_json::to_string(&resp) {
+        Ok(mut out) => {
+            out.push('\n');
+            let mut w = stream;
+            let _ = w.write_all(out.as_bytes());
+            let _ = w.flush();
+        }
+        Err(e) => {
+            eprintln!("filbert-daemon: failed to serialize IPC response: {e}");
+        }
     }
 }
 
@@ -782,12 +817,12 @@ fn dispatch_request(req: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcResponse {
             // Explicit manual RunNow processes immediately (`enforce_settle = false`).
             let reports = execute_folder_sweep(ctx, folder_id.as_deref(), false);
             ctx.tray.refresh();
-            IpcResponse::RunReports(reports)
+            IpcResponse::RunReports { reports }
         }
         IpcRequest::RunRule { rule_id } => match execute_single_rule(ctx, &rule_id) {
             Ok(reports) => {
                 ctx.tray.refresh();
-                IpcResponse::RunReports(reports)
+                IpcResponse::RunReports { reports }
             }
             Err(message) => IpcResponse::Error { message },
         },
@@ -862,7 +897,7 @@ fn dispatch_request(req: IpcRequest, ctx: &Arc<DaemonContext>) -> IpcResponse {
         IpcRequest::GetActivity { limit } => {
             let guard = ctx.shared.lock().unwrap();
             let items = guard.state.activity.iter().take(limit).cloned().collect();
-            IpcResponse::Activity(items)
+            IpcResponse::Activity { items }
         }
         IpcRequest::UndoEntry { entry_id } => {
             let _gate = ctx.sweep_gate.lock().unwrap();

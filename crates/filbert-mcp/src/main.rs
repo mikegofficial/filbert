@@ -611,7 +611,7 @@ fn tool_get_activity(args: &Value, paths: &StorePaths) -> Value {
         .clamp(1, 50) as usize;
 
     let entries = match send_request(&paths.socket_path, &IpcRequest::GetActivity { limit }) {
-        Ok(IpcResponse::Activity(list)) => list,
+        Ok(IpcResponse::Activity { items: list }) => list,
         _ => paths
             .load_state()
             .activity

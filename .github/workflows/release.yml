@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev libxkbcommon-dev libwayland-dev libgl-dev cmake pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release tarball (x86_64-unknown-linux-gnu)
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          STAGE="dist/filbert-${TAG}-x86_64-unknown-linux-gnu"
+          cargo build --release --workspace --locked
+          mkdir -p "${STAGE}/bin" dist/out
+          for bin in filbert filbert-daemon filbert-ai-worker filbert-mcp; do
+            strip "target/release/${bin}"
+            install -Dm755 "target/release/${bin}" "${STAGE}/bin/${bin}"
+          done
+          cp -r data "${STAGE}/data"
+          cp LICENSE README.md install.sh "${STAGE}/"
+          cp scripts/install-release.sh "${STAGE}/"
+          tar -C dist -czf "dist/out/filbert-${TAG}-x86_64-unknown-linux-gnu.tar.gz" "filbert-${TAG}-x86_64-unknown-linux-gnu"
+
+      - name: Build and smoke-test native Fedora RPM in Fedora container
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist/rpm-src
+          git archive --format=tar.gz --prefix="filbert-${VER}/" -o "dist/rpm-src/filbert-${VER}.tar.gz" HEAD
+
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            registry.fedoraproject.org/fedora:latest \
+            bash -euxc "
+              dnf install -y rpm-build rpmdevtools cargo rust gcc cmake pkg-config \
+                dbus-devel libxkbcommon-devel wayland-devel mesa-libGL-devel systemd-rpm-macros
+              rpmdev-setuptree
+              cp dist/rpm-src/filbert-${VER}.tar.gz /root/rpmbuild/SOURCES/
+              sed 's/^Version:.*/Version:        ${VER}/' packaging/filbert.spec > /root/rpmbuild/SPECS/filbert.spec
+              rpmbuild -ba /root/rpmbuild/SPECS/filbert.spec
+              dnf install -y /root/rpmbuild/RPMS/*/*.rpm
+              /usr/bin/filbert --version
+              /usr/bin/filbert check || true
+              cp /root/rpmbuild/RPMS/*/*.rpm /work/dist/out/
+              cp /root/rpmbuild/SRPMS/*.src.rpm /work/dist/out/
+            "
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd dist/out && sha256sum filbert-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Publish GitHub Release (on tag push)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release create "${TAG}" dist/out/* \
+            --title "Filbert ${TAG}" \
+            --generate-notes \
+            --verify-tag

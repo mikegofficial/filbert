@@ -289,6 +289,9 @@ pub struct GeneralSettings {
     /// (`org.kde.StatusNotifierItem`).
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
+    /// Use native OS/Wayland compositor window decorations instead of Filbert's custom M3 headerbar.
+    #[serde(default)]
+    pub use_native_decorations: bool,
     /// Global filename/glob ignore patterns (e.g. partial downloads, temp files).
     pub ignore_patterns: Vec<String>,
     /// Maximum number of activity log entries to keep.
@@ -307,6 +310,7 @@ impl Default for GeneralSettings {
             debounce_ms: 800,
             notifications_enabled: true,
             show_tray_icon: true,
+            use_native_decorations: false,
             ignore_patterns: vec![
                 "*.part".into(),
                 "*.crdownload".into(),

@@ -38,7 +38,7 @@ use filbert_core::config::{builtin_templates, Action, Rule, RuleScope};
 use filbert_core::engine::EvaluationResult;
 use filbert_core::fingerprint::{
     infer_source_folder_from_goal, inspect_example_file, synthesize_draft_from_goal_and_examples,
-    ExampleInspection, SourceFolderHint,
+    ExampleInspection, ParseConfidence, SourceFolderHint,
 };
 use filbert_core::ipc::DaemonStatus;
 use filbert_core::metadata::format_bytes;
@@ -273,6 +273,7 @@ impl FilbertApp {
             examples: inspections,
             clues: synth.clues,
             explanation: synth.explanation,
+            confidence: synth.confidence,
             rule: synth.rule,
         });
         self.command_input.clear();
@@ -330,11 +331,13 @@ impl FilbertApp {
             .map(|d| d.examples.clone())
             .unwrap_or_default();
         let synth = synthesize_draft_from_goal_and_examples(trimmed, &existing_examples, scope);
+        let is_ambiguous = matches!(synth.confidence, ParseConfidence::Ambiguous { .. });
         self.active_draft = Some(DraftAutomation {
             goal_text: trimmed.to_string(),
             examples: existing_examples,
             clues: synth.clues,
             explanation: synth.explanation,
+            confidence: synth.confidence,
             rule: synth.rule,
         });
         self.command_input.clear();
@@ -344,6 +347,16 @@ impl FilbertApp {
         self.inspector.tab = InspectorTab::Inspector;
         self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
+
+        // Auto-handoff strictly to local loopback AI (Ollama / local OpenAI) when enabled and
+        // the offline parser flags ambiguous phrasing. Cloud providers stay strictly manual opt-in.
+        if is_ambiguous
+            && self.ctrl.config.ai.enabled
+            && !self.ctrl.config.ai.provider.is_cloud()
+            && !self.inspector.ai_refine_busy
+        {
+            self.spawn_refine_draft_with_ai();
+        }
     }
 
     fn start_new_blank_automation(&mut self) {
@@ -361,6 +374,7 @@ impl FilbertApp {
             examples: Vec::new(),
             clues: Vec::new(),
             explanation: String::new(),
+            confidence: ParseConfidence::High,
             rule: r,
         });
         self.nav = NavPage::Automations;
@@ -369,6 +383,30 @@ impl FilbertApp {
         self.inspector.tab = InspectorTab::Inspector;
         self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
         self.inspector.invalidate_preview();
+    }
+
+    fn duplicate_rule_by_id(&mut self, rule_id: &str) {
+        let Some(pos) = self
+            .ctrl
+            .config
+            .automations
+            .iter()
+            .position(|r| r.id == rule_id)
+        else {
+            return;
+        };
+        let mut copy = self.ctrl.config.automations[pos].clone();
+        copy.id = Uuid::new_v4().to_string();
+        copy.name = format!("{} (Copy)", copy.name);
+        copy.enabled = false; // Always stage duplicates paused so user reviews before firing
+        let new_id = copy.id.clone();
+        let new_name = copy.name.clone();
+        self.ctrl.config.automations.insert(pos + 1, copy);
+        self.ctrl.save_config();
+        self.selection = Some(Selection::Rule(new_id));
+        self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
+        self.inspector.invalidate_preview();
+        self.show_toast(format!("Duplicated as \"{new_name}\" (paused)"));
     }
 
     fn trigger_run_all(&mut self) {
@@ -576,6 +614,7 @@ impl FilbertApp {
                             let scope = draft.rule.scope.clone();
                             draft.rule = first.rule;
                             draft.rule.scope = scope;
+                            draft.confidence = ParseConfidence::High;
                             draft.explanation = format!("Refined with AI: {}", first.rationale);
                             self.inspector.invalidate_preview();
                         }
@@ -613,28 +652,92 @@ impl FilbertApp {
         }
     }
 
+    fn step_automation_selection(&mut self, delta: isize) {
+        let visible_ids: Vec<String> = self
+            .ctrl
+            .config
+            .automations
+            .iter()
+            .filter(|rule| {
+                if let Some(ref fid) = self.folder_filter {
+                    if !rule.scope.includes_folder(fid) {
+                        return false;
+                    }
+                }
+                match self.state_filter {
+                    StateFilter::All => true,
+                    StateFilter::Active => rule.enabled,
+                    StateFilter::Paused => !rule.enabled,
+                }
+            })
+            .map(|r| r.id.clone())
+            .collect();
+
+        if visible_ids.is_empty() {
+            return;
+        }
+        let cur_pos = match &self.selection {
+            Some(Selection::Rule(rid)) => visible_ids.iter().position(|id| id == rid),
+            _ => None,
+        };
+        let next_idx = match cur_pos {
+            Some(i) => (i as isize + delta).clamp(0, visible_ids.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.selection = Some(Selection::Rule(visible_ids[next_idx].clone()));
+        self.inspector.inline_editor = crate::inspector::ActiveInlineEditor::None;
+        self.inspector.custom_sample = None;
+        self.inspector.invalidate_preview();
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
-        let (new_rule, open_prefs, run_all, open_folder_picker, focus_bar, escape) =
-            ctx.input(|i| {
-                (
-                    i.modifiers.command && i.key_pressed(egui::Key::N),
-                    i.modifiers.command && i.key_pressed(egui::Key::Comma),
-                    i.modifiers.command && i.key_pressed(egui::Key::R),
-                    i.modifiers.command && i.key_pressed(egui::Key::O),
-                    !wants_kb && i.key_pressed(egui::Key::Slash),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
+        let (
+            new_rule,
+            open_prefs,
+            run_all,
+            open_folder_picker,
+            dup_rule,
+            close_win,
+            focus_bar,
+            nav_up,
+            nav_down,
+            escape,
+        ) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(egui::Key::N),
+                i.modifiers.command && i.key_pressed(egui::Key::Comma),
+                i.modifiers.command && i.key_pressed(egui::Key::R),
+                i.modifiers.command && i.key_pressed(egui::Key::O),
+                i.modifiers.command && i.key_pressed(egui::Key::D),
+                i.modifiers.command && i.key_pressed(egui::Key::W),
+                !wants_kb && i.key_pressed(egui::Key::Slash),
+                !wants_kb && !i.modifiers.any() && i.key_pressed(egui::Key::ArrowUp),
+                !wants_kb && !i.modifiers.any() && i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
 
-        if new_rule {
+        if close_win {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if new_rule {
             self.start_new_blank_automation();
         } else if open_prefs {
             self.nav = NavPage::Preferences;
         } else if run_all {
             self.trigger_run_all();
+        } else if dup_rule {
+            if let Some(Selection::Rule(rid)) = self.selection.clone() {
+                self.duplicate_rule_by_id(&rid);
+            }
         } else if focus_bar {
             self.focus_command_bar = true;
+        } else if (nav_up || nav_down)
+            && self.nav == NavPage::Automations
+            && !self.is_first_run_view()
+            && !self.is_confirm_view()
+        {
+            self.step_automation_selection(if nav_up { -1 } else { 1 });
         } else if escape {
             if self.ai_modal.open {
                 self.ai_modal.open = false;
@@ -676,26 +779,63 @@ impl FilbertApp {
     }
 
     // ========================================================================
-    // INTEGRATED BORDERLESS CSD TOP HEADER BAR (Spotifast / GNOME Files style)
+    // INTEGRATED BORDERLESS CSD TOP HEADER BAR (or Clean Toolbar with Native Titlebar)
     // ========================================================================
 
     fn render_integrated_header_bar(&mut self, ui: &mut Ui) {
         let p = self.palette;
         let ctx = ui.ctx().clone();
         let header_rect = ui.max_rect();
+        let native_decorations = self.ctrl.config.settings.use_native_decorations;
 
-        // Dragging any empty header region moves the borderless window; double-click maximizes.
-        let drag_resp = ui.interact(
-            header_rect,
-            ui.scope_id().with("csd_titlebar_drag"),
-            egui::Sense::click_and_drag(),
-        );
-        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        let mut switch_to_native_titlebar = false;
+        if !native_decorations {
+            // Dragging any empty header region moves the borderless window; double-click maximizes.
+            let drag_resp = ui.interact(
+                header_rect,
+                ui.scope_id().with("csd_titlebar_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag_resp.double_clicked() {
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+            }
+            drag_resp.context_menu(|ui| {
+                ui.set_min_width(240.0);
+                if ui.button("Minimize").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    ui.close();
+                }
+                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                if ui
+                    .button(if is_max { "Restore Window" } else { "Maximize Window" })
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Use System Window Titlebar").clicked() {
+                    switch_to_native_titlebar = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .button("Close Window (Watcher Stays in Menu Bar)")
+                    .clicked()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
         }
-        if drag_resp.double_clicked() {
-            let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+        if switch_to_native_titlebar {
+            self.ctrl.config.settings.use_native_decorations = true;
+            self.ctrl.save_config();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
         }
 
         ui.horizontal_centered(|ui| {
@@ -719,7 +859,7 @@ impl FilbertApp {
             // Center: Clear Quick Rule Composer Pill + consolidated + New menu
             // Hidden during First Run & Confirm mode so only one primary CTA exists on screen.
             if !self.is_first_run_view() && !self.is_confirm_view() {
-                let right_controls_w = 186.0;
+                let right_controls_w = if native_decorations { 92.0 } else { 186.0 };
                 let bar_w = (ui.available_width() - right_controls_w).clamp(240.0, 520.0);
                 let (bar_rect, _) =
                     ui.allocate_exact_size(Vec2::new(bar_w, 32.0), egui::Sense::hover());
@@ -809,6 +949,7 @@ impl FilbertApp {
                                     examples: Vec::new(),
                                     clues: Vec::new(),
                                     explanation: r.description.clone(),
+                                    confidence: ParseConfidence::High,
                                     rule: r,
                                 });
                                 self.nav = NavPage::Automations;
@@ -833,26 +974,30 @@ impl FilbertApp {
                     });
             }
 
-            // Right: Native-style circular CSD Window Controls (`–`, `□`, `×`)
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if window_control_button(ui, Icon::X, true, "Close", &p).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                let max_icon = if is_max {
-                    Icon::WindowRestore
-                } else {
-                    Icon::WindowMaximize
-                };
-                let max_tip = if is_max { "Restore" } else { "Maximize" };
-                if window_control_button(ui, max_icon, false, max_tip, &p).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                }
-                if window_control_button(ui, Icon::WindowMinimize, false, "Minimize", &p).clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-            });
+            // Right: Native-style circular CSD Window Controls (`–`, `□`, `×`) when custom chrome is active
+            if !native_decorations {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if window_control_button(ui, Icon::X, true, "Close (Ctrl+W)", &p).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    let max_icon = if is_max {
+                        Icon::WindowRestore
+                    } else {
+                        Icon::WindowMaximize
+                    };
+                    let max_tip = if is_max { "Restore" } else { "Maximize" };
+                    if window_control_button(ui, max_icon, false, max_tip, &p).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+                    if window_control_button(ui, Icon::WindowMinimize, false, "Minimize", &p)
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
+            }
         });
     }
 
@@ -962,24 +1107,86 @@ impl FilbertApp {
             self.nav = NavPage::Automations;
         }
 
-        let folders_snap: Vec<(String, String, usize)> = self
+        let folders_snap: Vec<(String, String, PathBuf, usize)> = self
             .ctrl
             .config
             .folders
             .iter()
             .map(|f| {
                 let c = self.ctrl.config.rules_for_folder(&f.id).len();
-                (f.id.clone(), f.name.clone(), c)
+                (f.id.clone(), f.name.clone(), f.path.clone(), c)
             })
             .collect();
 
-        for (fid, fname, count) in folders_snap {
+        let mut run_folder_id: Option<String> = None;
+        let mut remove_folder_id: Option<(String, String)> = None;
+        let mut edit_ignore_dir: Option<PathBuf> = None;
+
+        for (fid, fname, fpath, count) in folders_snap {
             let active = self.nav == NavPage::Automations
                 && self.folder_filter.as_deref() == Some(fid.as_str());
-            if rail_folder_row(ui, Icon::Folder, &fname, Some(count), active, &p).clicked() {
-                self.folder_filter = Some(fid);
+            let f_resp = rail_folder_row(ui, Icon::Folder, &fname, Some(count), active, &p);
+            if f_resp.clicked() {
+                self.folder_filter = Some(fid.clone());
                 self.nav = NavPage::Automations;
             }
+            f_resp.context_menu(|ui| {
+                ui.set_min_width(210.0);
+                if ui.button("Run Folder Rules Now").clicked() {
+                    run_folder_id = Some(fid.clone());
+                    ui.close();
+                }
+                if ui.button("Open in File Manager").clicked() {
+                    let mut cmd = std::process::Command::new("xdg-open");
+                    cmd.arg(&fpath);
+                    let _ = filbert_core::metadata::spawn_and_reap(cmd);
+                    ui.close();
+                }
+                if ui.button("Open / Create .filbertignore").clicked() {
+                    edit_ignore_dir = Some(fpath.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Stop Watching Folder").clicked() {
+                    remove_folder_id = Some((fid.clone(), fname.clone()));
+                    ui.close();
+                }
+            });
+        }
+
+        if let Some(fid) = run_folder_id {
+            if !self.inspector.run_busy {
+                self.inspector.run_busy = true;
+                self.show_toast("Running folder rules in background…");
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut tmp = AppController::new();
+                    let reps = tmp.run_now(Some(&fid));
+                    let acted: usize = reps.iter().map(|r| r.actions_executed).sum();
+                    let scanned: usize = reps.iter().map(|r| r.scanned_files).sum();
+                    let _ = tx.send((true, scanned, acted));
+                });
+                self.run_rx = Some(rx);
+            }
+        }
+        if let Some(dir) = edit_ignore_dir {
+            let ignore_file = dir.join(filbert_core::engine::FILBERTIGNORE_FILENAME);
+            if !ignore_file.exists() {
+                let starter = "# .filbertignore — patterns ignored by Filbert in this folder\n# Examples:\n# *.iso\n# keep-folder/\n# taxes/2026-*.pdf\n";
+                let _ = std::fs::write(&ignore_file, starter);
+            }
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(&ignore_file);
+            let _ = filbert_core::metadata::spawn_and_reap(cmd);
+            self.show_toast(format!("Opened {}", ignore_file.display()));
+        }
+        if let Some((fid, fname)) = remove_folder_id {
+            self.ctrl.config.folders.retain(|f| f.id != fid);
+            if self.folder_filter.as_deref() == Some(fid.as_str()) {
+                self.folder_filter = None;
+            }
+            self.ctrl.save_config();
+            self.show_toast(format!("Stopped watching \"{fname}\""));
         }
 
         // Bottom pinned Preferences + subtle version
@@ -1255,6 +1462,7 @@ impl FilbertApp {
                             examples: Vec::new(),
                             clues: Vec::new(),
                             explanation: r.description.clone(),
+                            confidence: ParseConfidence::High,
                             rule: r,
                         });
                         self.selection = Some(Selection::Draft);
@@ -1511,8 +1719,67 @@ impl FilbertApp {
                                     }
                                 });
 
-                            // Inline contextual AI note (only when Smart Match is used & AI is off)
-                            if uses_ai && ai_disabled {
+                            // Local AI auto-refining status or offline ambiguity hint
+                            if self.inspector.ai_refine_busy {
+                                ui.add_space(12.0);
+                                egui::Frame::new()
+                                    .fill(p.accent_soft)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            icon_widget(ui, Icon::Sparkles, 13.5, p.accent);
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Refining complex phrasing locally with Ollama…",
+                                                )
+                                                .font(font_medium(12.0))
+                                                .color(p.text_primary),
+                                            );
+                                        });
+                                    });
+                            } else if let ParseConfidence::Ambiguous { ref reasons } =
+                                draft_snap.confidence
+                            {
+                                if let Some(first_reason) = reasons.first() {
+                                    ui.add_space(12.0);
+                                    egui::Frame::new()
+                                        .fill(p.surface_hover)
+                                        .stroke(Stroke::new(1.0, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(12))
+                                        .inner_margin(egui::Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_wrapped(|ui| {
+                                                icon_widget(ui, Icon::Sparkles, 13.5, p.accent);
+                                                ui.label(
+                                                    egui::RichText::new(first_reason)
+                                                        .font(font_regular(12.0))
+                                                        .color(p.text_secondary),
+                                                );
+                                                if ai_disabled
+                                                    && ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                egui::RichText::new(
+                                                                    "Enable Local Ollama",
+                                                                )
+                                                                .font(font_semibold(12.0))
+                                                                .color(p.accent)
+                                                                .underline(),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .clicked()
+                                                {
+                                                    action_open_ai = true;
+                                                }
+                                            });
+                                        });
+                                }
+                            } else if uses_ai && ai_disabled {
                                 ui.add_space(12.0);
                                 egui::Frame::new()
                                     .fill(p.accent_soft)
@@ -1645,13 +1912,18 @@ impl FilbertApp {
 
         let mut toggle_changes: Vec<(usize, bool)> = Vec::new();
         let mut reorder_swap: Option<(usize, usize)> = None;
+        let mut move_to_top_idx: Option<usize> = None;
         let mut clicked_rule_id: Option<String> = None;
+        let mut run_rule_id: Option<String> = None;
+        let mut duplicate_rule_id: Option<String> = None;
+        let mut copy_json_idx: Option<usize> = None;
+        let mut delete_rule_idx: Option<usize> = None;
 
         egui::ScrollArea::vertical()
             .id_salt("automations_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // If an active Draft exists, pin it cleanly at the very top with a subtle blue highlight!
+                // If an active Draft exists, pin it cleanly at the very top with a subtle accent highlight!
                 if let Some(ref draft) = self.active_draft {
                     let is_sel = self.selection == Some(Selection::Draft);
                     let summary = rule_one_line_summary(&draft.rule, &folders_snap);
@@ -1724,6 +1996,12 @@ impl FilbertApp {
                         RowEvent::Select => clicked_rule_id = Some(rule.id.clone()),
                         RowEvent::MoveUp => reorder_swap = Some((idx, idx - 1)),
                         RowEvent::MoveDown => reorder_swap = Some((idx, idx + 1)),
+                        RowEvent::MoveToTop => move_to_top_idx = Some(idx),
+                        RowEvent::RunNow => run_rule_id = Some(rule.id.clone()),
+                        RowEvent::ToggleEnabled => toggle_changes.push((idx, !rule.enabled)),
+                        RowEvent::Duplicate => duplicate_rule_id = Some(rule.id.clone()),
+                        RowEvent::CopyJson => copy_json_idx = Some(idx),
+                        RowEvent::Delete => delete_rule_idx = Some(idx),
                         RowEvent::None => {}
                     }
 
@@ -1769,6 +2047,44 @@ impl FilbertApp {
         if let Some((a, b)) = reorder_swap {
             self.ctrl.config.automations.swap(a, b);
             self.ctrl.save_config();
+        }
+        if let Some(idx) = move_to_top_idx {
+            if idx > 0 && idx < self.ctrl.config.automations.len() {
+                let r = self.ctrl.config.automations.remove(idx);
+                self.ctrl.config.automations.insert(0, r);
+                self.ctrl.save_config();
+                self.show_toast("Moved automation to top priority.");
+            }
+        }
+        if let Some(idx) = copy_json_idx {
+            if let Some(r) = self.ctrl.config.automations.get(idx) {
+                if let Ok(json) = serde_json::to_string_pretty(r) {
+                    ui.ctx().copy_text(json);
+                    self.show_toast("Copied rule JSON to clipboard.");
+                }
+            }
+        }
+        if let Some(idx) = delete_rule_idx {
+            if idx < self.ctrl.config.automations.len() {
+                let removed = self.ctrl.config.automations.remove(idx);
+                self.ctrl.save_config();
+                if self.selection.as_ref() == Some(&Selection::Rule(removed.id.clone())) {
+                    self.selection = self
+                        .ctrl
+                        .config
+                        .automations
+                        .first()
+                        .map(|r| Selection::Rule(r.id.clone()));
+                    self.inspector.invalidate_preview();
+                }
+                self.show_toast(format!("Deleted \"{}\"", removed.name));
+            }
+        }
+        if let Some(rid) = duplicate_rule_id {
+            self.duplicate_rule_by_id(&rid);
+        }
+        if let Some(rid) = run_rule_id {
+            self.trigger_run_rule(rid);
         }
         if let Some(rid) = clicked_rule_id {
             self.selection = Some(Selection::Rule(rid));
@@ -1833,7 +2149,7 @@ impl FilbertApp {
             }
         };
 
-        // Left: Crisp 36×36 icon tile (monochrome when idle, Studio Blue soft tint when selected)
+        // Left: Crisp 36×36 icon tile
         let tile_rect = Rect::from_center_size(
             Pos2::new(rect.left() + 30.0, rect.center().y),
             Vec2::splat(36.0),
@@ -1884,7 +2200,7 @@ impl FilbertApp {
         ui.painter()
             .galley(Pos2::new(text_left, rect.top() + 35.0), sub_galley, p.text_secondary);
 
-        // Right: Hover priority arrows + tabular count + slim Studio Blue toggle
+        // Right: Hover priority arrows + tabular count + slim toggle
         let right_rect = Rect::from_min_max(
             Pos2::new(rect.right() - right_reserved, rect.top()),
             Pos2::new(rect.right() - 14.0, rect.bottom()),
@@ -1926,6 +2242,43 @@ impl FilbertApp {
                 }
             });
         });
+
+        if !is_draft {
+            let cur_enabled = *toggle_val;
+            row_resp.context_menu(|ui| {
+                ui.set_min_width(210.0);
+                if ui.button("Run Rule Now").clicked() {
+                    ev = RowEvent::RunNow;
+                    ui.close();
+                }
+                let toggle_lbl = if cur_enabled {
+                    "Pause Rule"
+                } else {
+                    "Enable Rule"
+                };
+                if ui.button(toggle_lbl).clicked() {
+                    ev = RowEvent::ToggleEnabled;
+                    ui.close();
+                }
+                if ui.button("Duplicate Rule (Ctrl+D)").clicked() {
+                    ev = RowEvent::Duplicate;
+                    ui.close();
+                }
+                if can_up && ui.button("Move to Top Priority").clicked() {
+                    ev = RowEvent::MoveToTop;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Copy Rule JSON").clicked() {
+                    ev = RowEvent::CopyJson;
+                    ui.close();
+                }
+                if ui.button("Delete Rule").clicked() {
+                    ev = RowEvent::Delete;
+                    ui.close();
+                }
+            });
+        }
 
         if row_resp.clicked() && !clicked_control && ev == RowEvent::None {
             ev = RowEvent::Select;
@@ -2033,6 +2386,12 @@ enum RowEvent {
     Select,
     MoveUp,
     MoveDown,
+    MoveToTop,
+    RunNow,
+    ToggleEnabled,
+    Duplicate,
+    CopyJson,
+    Delete,
 }
 
 impl eframe::App for FilbertApp {
@@ -2054,7 +2413,9 @@ impl eframe::App for FilbertApp {
         self.poll_background_tasks(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
-        handle_borderless_window_resize(&ctx);
+        if !self.ctrl.config.settings.use_native_decorations {
+            handle_borderless_window_resize(&ctx);
+        }
 
         let p = self.palette;
 
@@ -2442,7 +2803,7 @@ impl eframe::App for FilbertApp {
 
         // Crisp 1px outer silhouette border around borderless window when not maximized
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        if !is_max {
+        if !is_max && !self.ctrl.config.settings.use_native_decorations {
             let screen = ctx.content_rect();
             ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,

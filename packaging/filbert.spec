@@ -1,5 +1,5 @@
 Name:           filbert
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Fast native Fedora/Linux (Wayland/egui) automated file organizer inspired by Hazel
 
@@ -28,17 +28,21 @@ Suggests:       tesseract
 %description
 Filbert is a native Wayland/X11 Linux automated file organizer inspired by
 Noodlesoft Hazel for macOS. It pairs a lightweight headless inotify watcher
-daemon (filbert-daemon) with a bespoke Rust + egui desktop studio supporting
-goal-first multi-folder automations, Drop-an-Example local fingerprinting,
-live file match previews, nested All/Any/None conditions, pattern capture
-tokens, full Undo/Revert activity history, XDG Trash auto-cleanup, and Linux
-App Sweep.
+daemon (filbert-daemon) and persistent StatusNotifierItem top menu-bar icon
+with a bespoke Rust + egui Material 3 desktop studio supporting goal-first
+multi-folder automations, Drop-an-Example local fingerprinting, live file match
+previews, nested All/Any/None conditions, pattern capture tokens, full
+Undo/Revert activity history, XDG Trash auto-cleanup, and Linux App Sweep.
 
 %prep
 %autosetup
 
 %build
-cargo build --release --workspace --locked
+if [ -f .cargo/config.toml ]; then
+    cargo build --release --workspace --locked --offline
+else
+    cargo build --release --workspace --locked
+fi
 
 %install
 install -Dm755 target/release/filbert %{buildroot}%{_bindir}/filbert
@@ -72,5 +76,8 @@ sed -i 's|%h/.local/bin/filbert-daemon|%{_bindir}/filbert-daemon|g' %{buildroot}
 %{_userunitdir}/filbert.service
 
 %changelog
+* Fri Jan 01 2027 Michael W. Gnagy - 0.2.0-1
+- Add StatusNotifierItem top menu-bar tray indicator, compound natural-language parser, bounded recursive subfolder watching, Wayland titlebar toggle, and COPR offline vendored SRPM support
+
 * Mon Dec 21 2026 Michael W. Gnagy - 0.1.0-1
 - Initial release of Filbert
